@@ -1,0 +1,203 @@
+diff --git a/MQTTSNGateway/src/MQTTSNGWBrokerRecvTask.cpp b/MQTTSNGateway/src/MQTTSNGWBrokerRecvTask.cpp
+index b702ab5..8d7fab5 100644
+--- a/MQTTSNGateway/src/MQTTSNGWBrokerRecvTask.cpp
++++ b/MQTTSNGateway/src/MQTTSNGWBrokerRecvTask.cpp
+@@ -19,6 +19,7 @@
+ #include "MQTTSNGWClientList.h"
+ #include "MQTTSNGateway.h"
+ #include <unistd.h>
++#include <sys/eventfd.h>
+
+ using namespace std;
+ using namespace MQTTSNGW;
+@@ -58,7 +59,7 @@ void BrokerRecvTask::run(void)
+     int rc;
+     Event* ev = nullptr;
+     fd_set rset;
+-    fd_set wset;
++    const int wake = _gateway->brokerWakeFd();
+
+     while (true)
+     {
+@@ -71,8 +72,13 @@ void BrokerRecvTask::run(void)
+         timeout.tv_sec = 0;
+         timeout.tv_usec = 500000;    // 500 msec
+         FD_ZERO(&rset);
+-        FD_ZERO(&wset);
++
+         int maxSock = 0;
++        if (wake >= 0)
++        {
++            FD_SET(wake, &rset);
++            maxSock = wake;
++        }
+         int sockfd = 0;
+
+         /* Prepare sockets list to read */
+@@ -83,8 +89,10 @@ void BrokerRecvTask::run(void)
+             if (client->getNetwork()->isValid())
+             {
+                 sockfd = client->getNetwork()->getSock();
+-                FD_SET(sockfd, &rset);
+-                FD_SET(sockfd, &wset);
++                if (sockfd >= FD_SETSIZE)
++                    throw Exception("Broker descriptor exceeds select capacity", 0);
++                if (sockfd >= 0)
++                    FD_SET(sockfd, &rset);
+                 if (sockfd > maxSock)
+                 {
+                     maxSock = sockfd;
+@@ -93,7 +101,7 @@ void BrokerRecvTask::run(void)
+             client = client->getNextClient();
+         }
+
+-        if (maxSock == 0)
++        if (wake < 0 && maxSock == 0)
+         {
+             usleep(500 * 1000);
+         }
+@@ -104,6 +112,15 @@ void BrokerRecvTask::run(void)
+
+             if (activity > 0)
+             {
++                // Discard the old snapshot on membership changes. Any pending
++                // broker data stays readable in the next level-triggered select.
++                if (wake >= 0 && FD_ISSET(wake, &rset))
++                {
++                    eventfd_t count;
++                    if (eventfd_read(wake, &count) < 0 && errno != EINTR && errno != EAGAIN)
++                        throw Exception("Broker wakeup read failed", errno);
++                    continue;
++                }
+                 client = _gateway->getClientList()->getClient(0);
+
+                 while (client)
+@@ -112,7 +129,7 @@ void BrokerRecvTask::run(void)
+                     if (client->getNetwork()->isValid())
+                     {
+                         int sockfd = client->getNetwork()->getSock();
+-                        if (FD_ISSET(sockfd, &rset))
++                        if (sockfd >= 0 && sockfd < FD_SETSIZE && FD_ISSET(sockfd, &rset))
+                         {
+                             packet = new MQTTGWPacket();
+                             rc = 0;
+diff --git a/MQTTSNGateway/src/MQTTSNGWBrokerSendTask.cpp b/MQTTSNGateway/src/MQTTSNGWBrokerSendTask.cpp
+index e061d0c..951a078 100644
+--- a/MQTTSNGateway/src/MQTTSNGWBrokerSendTask.cpp
++++ b/MQTTSNGateway/src/MQTTSNGWBrokerSendTask.cpp
+@@ -86,9 +86,11 @@ void BrokerSendTask::run()
+             if (packet->getType() == CONNECT && client->getNetwork()->isValid())
+             {
+                 client->getNetwork()->close();
++                _gateway->brokerSocketsChanged();
+             }
+
+-            if (!client->getNetwork()->isValid())
++            const bool newSocket = !client->getNetwork()->isValid();
++            if (newSocket)
+             {
+                 /* connect to the broker and send a packet */
+
+@@ -110,6 +112,7 @@ void BrokerSendTask::run()
+                     ERRMSG_HEADER, client->getClientId(), errno, strerror(errno), ERRMSG_FOOTER);
+                     delete ev;
+                     client->getNetwork()->close();
++                    _gateway->brokerSocketsChanged();
+                     continue;
+                 }
+             }
+@@ -125,8 +128,11 @@ void BrokerSendTask::run()
+                 else if (packet->getType() == DISCONNECT)
+                 {
+                     client->getNetwork()->close();
++                    _gateway->brokerSocketsChanged();
+                     client->disconnected();
+                 }
++                if (newSocket)
++                    _gateway->brokerSocketsChanged();
+                 log(client, packet);
+             }
+             else
+@@ -136,6 +142,7 @@ void BrokerSendTask::run()
+                 if ( errno != EBADF)
+                 {
+                     client->getNetwork()->close();
++                    _gateway->brokerSocketsChanged();
+                 }
+
+                 /* Disconnect the client */
+diff --git a/MQTTSNGateway/src/MQTTSNGateway.cpp b/MQTTSNGateway/src/MQTTSNGateway.cpp
+index d672268..5526430 100644
+--- a/MQTTSNGateway/src/MQTTSNGateway.cpp
++++ b/MQTTSNGateway/src/MQTTSNGateway.cpp
+@@ -21,6 +21,10 @@
+ #include "MQTTSNGWQoSm1Proxy.h"
+ #include "MQTTSNGWClient.h"
+ #include <string.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++#include <cstdlib>
++#include <cerrno>
+ using namespace MQTTSNGW;
+
+ char* currentDateTime(void);
+@@ -41,8 +45,25 @@ Gateway::Gateway(void)
+     _stopFlg = false;
+ }
+
++// Single reader. The count is only a hint to rescan, never a socket ID.
++void Gateway::brokerSocketsChanged()
++{
++    if (_brokerWake < 0)
++        return;
++    while (eventfd_write(_brokerWake, 1) < 0)
++    {
++        if (errno == EINTR)
++            continue;
++        if (errno != EAGAIN)  // A full counter is already readable.
++            throw Exception("Broker wakeup failed", errno);
++        break;
++    }
++}
++
+ Gateway::~Gateway()
+ {
++    if (_brokerWake >= 0)
++        close(_brokerWake);
+     if (_params.loginId)
+     {
+         free(_params.loginId);
+@@ -148,6 +169,14 @@ void Gateway::initialize(int argc, char** argv)
+     theGateway = this;
+
+     MultiTaskProcess::initialize(argc, argv);
++    const char* mode = std::getenv("BENCH_GATEWAY_WAKEUP");
++    if (!mode || strcmp(mode, "poll") != 0)
++    {
++        _brokerWake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++        if (_brokerWake < 0 || _brokerWake >= FD_SETSIZE)
++            throw Exception("Cannot allocate broker wakeup descriptor", errno);
++    }
++    fprintf(stderr, "Broker wakeup %s\n", _brokerWake < 0 ? "poll" : "eventfd");
+     resetRingBuffer();
+
+     _params.configDir = *getConfigDirName();
+diff --git a/MQTTSNGateway/src/MQTTSNGateway.h b/MQTTSNGateway/src/MQTTSNGateway.h
+index d4836ae..f118c55 100644
+--- a/MQTTSNGateway/src/MQTTSNGateway.h
++++ b/MQTTSNGateway/src/MQTTSNGateway.h
+@@ -191,6 +191,8 @@ public:
+     EventQue* getPacketEventQue(void);
+     EventQue* getClientSendQue(void);
+     EventQue* getBrokerSendQue(void);
++    int brokerWakeFd() const { return _brokerWake; }
++    void brokerSocketsChanged();
+     ClientList* getClientList(void);
+     SensorNetwork* getSensorNetwork(void);
+     LightIndicator* getLightIndicator(void);
+@@ -205,4 +207,5 @@ public:
+     void requestSensorNetSubTask(void);
+
+ private:
++    int _brokerWake = -1;
+     GatewayParams _params;

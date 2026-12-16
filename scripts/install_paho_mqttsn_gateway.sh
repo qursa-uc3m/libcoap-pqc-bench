@@ -6,6 +6,7 @@ dir="$REPO_ROOT/paho-mqttsn-gateway"
 checkout_dependency "$dir" qursa-uc3m/paho.mqtt-sn.embedded-c.wolfssl-pq 102f69037619e283bf080b5e79b792416cc13a9c
 ln -sfn "$REPO_ROOT/certs" "$dir/certs"
 gateway="$dir/MQTTSNGateway"
+apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/broker-wakeup.patch"
 
 build_gateway() {
     local transport=$1 build="$dir/build.gateway.$1" output="$gateway/bin-$1"
@@ -15,6 +16,7 @@ build_gateway() {
         install_oqs_header
         apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/fragmented-hello.patch"
         apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/experimental-groups.patch"
+        apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/listener.patch"
         args+=(-DSSL_LIB=wolfssl -DWOLFSSL_GROUPS="${ALL_GROUPS//,/:}"
                -DWOLFSSL_LIBRARY="$PREFIX/lib/libwolfssl.so" -DWOLFSSL_INCLUDE_DIR="$PREFIX/include")
     fi
