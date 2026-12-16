@@ -9,6 +9,7 @@ def write_outcomes(session, attempts, n, out):
     batches, clients = [], []
     keys = ["mode", "group", "cert", "resource", "confirm", "backend"]
     identity = {}
+    stack = None
     for trial in attempts.fillna("").to_dict("records"):
         folder = session / f"iter_{trial['iteration']}"
         path = folder / trial["outcome"]
@@ -26,11 +27,15 @@ def write_outcomes(session, attempts, n, out):
             raise ValueError(f"Invalid client set or configuration in {path}")
         fingerprint = tuple(data.get(k) for k in (
             "binary_sha256", "client_sha256", "wolfssl_sha256", "client_wolfssl_sha256",
-            "adapter_sha256", "client_adapter_sha256", "gateway_wakeup", "messages",
+            "adapter_sha256", "client_adapter_sha256", "mqttsn_library_sha256", "gateway_wakeup", "messages",
             "resource", "host", "energy", "qos", "machine", "deadline", "dtls_trace"))
         if identity.setdefault(data["name"], fingerprint) != fingerprint:
             raise ValueError(f"Mixed builds or workloads in {path}")
-        batch.update(observed=True, name=data["name"], messages=data["messages"],
+        implementation = {k: data.get(k) for k in ("mqttsn_client", "mqttsn_version")}
+        if stack is not None and stack != implementation:
+            raise ValueError(f"Mixed MQTT-SN implementations in {session}")
+        stack = implementation
+        batch.update(**stack, observed=True, name=data["name"], messages=data["messages"],
                      qos=data.get("qos"), deadline=data.get("deadline"), cycles=data["cycles"], energy=data["energy"],
                      gateway_wakeup=data["gateway_wakeup"], server_window_s=data["server_window_s"],
                      enable_roundtrip_s=data["enable_roundtrip_s"],
@@ -45,7 +50,7 @@ def write_outcomes(session, attempts, n, out):
         if trial["exit_status"] == 0 and batch["successes"] != n:
             raise ValueError(f"Incomplete successful batch {path}")
         for row in rows:
-            clients.append({**trial, "name": data["name"], "batch_status": trial["exit_status"],
+            clients.append({**trial, **stack, "name": data["name"], "batch_status": trial["exit_status"],
                             **{k: v for k, v in row.items() if k != "events_ns"}})
     pd.DataFrame(batches).to_csv(out / "batches.csv", index=False)
     pd.DataFrame(clients, columns=None if clients else ["run", "attempt", "client"]).to_csv(
@@ -56,6 +61,8 @@ def write_outcomes(session, attempts, n, out):
         first = [c for c in clients if c["run"] in runs and c["attempt"] == 1]
         launched = [c for c in first if c["handshake_started"]]
         record = dict(zip(keys, config))
+        if stack:
+            record.update(stack)
         successes = sum(c["success"] for c in first)
         record.update(planned_batches=len(runs), retries=len(frame)-len(runs),
                       unobserved_attempts=int((~frame.observed).sum()),

@@ -29,6 +29,7 @@ WOQS_REVISION = (HERE / "oqs/woqs.rev").read_text().strip()
 GROUPS_REVISION = (HERE / "oqs/groups.rev").read_text().strip()
 EXPERIMENTAL_KEMS = dict(line.split() for line in
                          (HERE / "oqs/experimental-groups.txt").read_text().splitlines())
+MQTTSN_CLIENTS = {"paho": "paho-mqttsn-pqc-clients", "wolfmqtt": "pq-mqtt-sn-clients"}
 
 
 def options():
@@ -65,6 +66,9 @@ def options():
         p.error("Invalid gateway wakeup")
     a.require_perf |= env.get("BENCH_REQUIRE_PERF") == "true"
     a.coap = a.protocol == "coap"
+    a.mqttsn_client = None if a.coap else env.get("BENCH_MQTTSN_CLIENT", "paho")
+    if not a.coap and a.mqttsn_client not in MQTTSN_CLIENTS:
+        p.error("Select paho or wolfmqtt for the MQTT-SN client")
     a.pki = a.sec_mode == "pki"
     if a.side == "client" and (not a.n or a.n < 1):
         p.error("Supply positive -n")
@@ -357,9 +361,15 @@ def energy(work, backend, window):
             stop(proc)
 
 
+def mqttsn_library(stack):
+    if stack == "wolfmqtt":
+        return ROOT / ".deps/local/lib/libwolfmqtt.so"
+    return ROOT / MQTTSN_CLIENTS[stack] / "build/lib/libMQTTSNPacket.so"
+
+
 def client_command(a):
     if not a.coap:
-        cmd = [ROOT / "pq-mqtt-sn-clients/build/bin" / ("sn-" + a.role),
+        cmd = [ROOT / MQTTSN_CLIENTS[a.mqttsn_client] / "build/bin" / ("sn-" + a.role),
                "-h", a.host, "-p", str(a.port)]
         if a.role == "pub":
             cmd += ["-q", str(a.qos)]
@@ -569,6 +579,8 @@ def run(a):
     if not a.coap and f"Broker wakeup {a.gateway_wakeup}" not in (work / "server.log").read_text(errors="replace"):
         raise RuntimeError("Missing gateway wakeup marker. Rebuild gateway")
     metadata.update(group=group, backend=a.backend, energy=monitor, window=window,
+                    mqttsn_client=a.mqttsn_client, mqttsn_version=None if a.coap else "1.2",
+                    mqttsn_library_sha256=None if a.coap else digest(mqttsn_library(a.mqttsn_client)),
                     gateway_wakeup=None if a.coap else a.gateway_wakeup,
                     host=a.host, messages=a.messages, qos=a.qos, deadline=a.deadline,
                     callback_revision=WOQS_REVISION if a.backend == "liboqs" else None,

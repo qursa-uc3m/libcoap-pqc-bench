@@ -15,7 +15,7 @@ Subscriber client with identical timing hooks for consistent measurement across 
 
 ## Usage
 
-Run `./scripts/install_mqttsn_clients.sh` from the repository root. It installs the timing hooks and applies `wolfssl.patch` to the common DTLS setup. The patch sets the gateway MTU, uses wolfMQTT's certificate checks and rejects invalid group lists. The build disables stdin polling for unattended clients.
+Run `./scripts/install_mqttsn_clients.sh wolfmqtt` from the repository root. It installs the timing hooks and applies `wolfssl.patch` to the common DTLS setup. The patch sets the gateway MTU, uses wolfMQTT's certificate checks and rejects invalid group lists. The build disables stdin polling for unattended clients.
 
 ## Environment Variables
 

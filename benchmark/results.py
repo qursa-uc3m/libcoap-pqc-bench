@@ -83,6 +83,7 @@ def read_runs(paths):
     runs = [read_iteration(path) for path in paths]
     for key in ("binary_sha256", "client_sha256", "wolfssl_sha256", "adapter_sha256",
                 "client_wolfssl_sha256", "client_adapter_sha256", "backend",
+                "mqttsn_client", "mqttsn_version", "mqttsn_library_sha256",
                 "negotiated", "resource", "energy", "machine", "messages", "gateway_wakeup", "host", "qos"):
         if len({r.metadata.get(key) for r in runs}) != 1:
             raise ValueError(f"Inconsistent {key} across iterations for {paths[0]}")

@@ -37,6 +37,12 @@ Each MQTT-SN role includes setup and disconnect. The QoS 0 publisher retains the
 # Observe the example resource for a minute with an active PSK
 ./benchmark/run_benchmarks.sh -protocol coap -n 25 -security psk -scenarios B -resources example_data -s 60 -report -y
 
+# Compare MQTT-SN 1.2 clients with the same block order and QoS 1
+for stack in paho wolfmqtt; do
+  ./benchmark/run_benchmarks.sh -protocol mqttsn -mqttsn-client "$stack" -n 2 \
+    -scenarios pub,sub -qos 1 -seed 41 -security pki,nosec -iterations 1 -report -y
+done
+
 # Concurrent publisher and subscriber batches on the Raspberry Pi gateway
 ./benchmark/run_benchmarks.sh -protocol mqttsn -rasp -n 25 -security pki,nosec -scenarios pub,sub \
   -parallelization parallel -iterations 5 -report -y
@@ -50,6 +56,7 @@ Use `./benchmark/run_benchmarks.sh --help` for the full list and [supported algo
 |---|---|
 | `-n N` | Required number of clients per run |
 | `-protocol coap` or `-protocol mqttsn` | CoAP is the default |
+| `-mqttsn-client paho` or `-mqttsn-client wolfmqtt` | MQTT-SN 1.2 client implementation. Defaults to Paho. |
 | `-security` | Defaults to `pki,psk,nosec` for CoAP and `pki,nosec` for MQTT-SN. Specify `pki,nosec` to skip PSK setup. |
 | `-scenarios` | Defaults to `A,B,C` or `pub,sub` |
 | `-resources` | CoAP defaults to `time,async`. Select `example_data` explicitly. Use `async?N` or `-async-delay N` for delayed responses. |

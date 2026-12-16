@@ -1,6 +1,6 @@
 # MQTT-SN gateway integration
 
-The [pinned research fork](https://github.com/qursa-uc3m/paho.mqtt-sn.embedded-c.wolfssl-pq/tree/8a7bb20674d48dec1838777bb410ddb86d46bc30) merges Paho develop at [4c9da82](https://github.com/eclipse-paho/paho.mqtt-sn.embedded-c/tree/4c9da82f6d5ae3abf55777d0fcc432aff1018217). Both versions compile the same wolfSSL transport. Each gateway has its own packet parser. The timed workloads use the 1.2 gateway because wolfMQTT 2.2.0 speaks MQTT-SN 1.2.
+The [pinned research fork](https://github.com/qursa-uc3m/paho.mqtt-sn.embedded-c.wolfssl-pq/tree/8a7bb20674d48dec1838777bb410ddb86d46bc30) merges Paho develop at [4c9da82](https://github.com/eclipse-paho/paho.mqtt-sn.embedded-c/tree/4c9da82f6d5ae3abf55777d0fcc432aff1018217). Both versions compile the same wolfSSL transport. Each gateway has its own packet parser. Both benchmark clients target the 1.2 gateway. The [2.0 review](https://github.com/qursa-uc3m/paho-mqttsn-pqc-clients/blob/93eca24fbedbefa349fc9890ba1de9e08c71e3a2/docs/mqtt-sn-2.md) describes the outstanding CONNECT and CONNACK checks.
 
 | Gateway | Installed binaries below `paho-mqttsn-gateway/` | Use |
 |---|---|---|
@@ -19,7 +19,7 @@ The server wrapper renders `gateway.conf` in a private temporary directory. It s
 
 Run `./scripts/install_paho_mqttsn_gateway.sh both` after installing wolfSSL. The previous installer modified tracked gateway files. If upgrading a patched checkout, move the entire `paho-mqttsn-gateway` directory to a backup location first. The new installer preserves local changes and applies no patches.
 
-The installer copies `gateway.conf` and `clients.conf`, sets the default groups from [groups.sh](../groups.sh) and passes the [application context hook](../oqs/gateway-context.cpp) to CMake. Native runs leave wolfCrypt in control. The ML-KEM comparison registers a liboqs callback. For [experimental groups](../../README.md#experimental-dtls-groups), the runner sets `MQTTSN_DTLS_GROUPS` on the gateway process. Both peers need the experimental wolfSSL build.
+The installer copies `gateway.conf` and `clients.conf`, sets the default groups from [groups.sh](../groups.sh) and passes the [application context hook](../oqs/mqttsn-context.cpp) to CMake. Native runs leave wolfCrypt in control. The ML-KEM comparison registers a liboqs callback. For [experimental groups](../../README.md#experimental-dtls-groups), the runner sets `MQTTSN_DTLS_GROUPS` on the gateway process. Both peers need the experimental wolfSSL build.
 
 ### Check both wire formats
 

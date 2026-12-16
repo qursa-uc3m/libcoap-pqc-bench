@@ -18,7 +18,7 @@ from energy.windows import integrate, summarize
 from observations import client_result, observe_trace, record_counts, traffic
 from outcomes import write_outcomes
 from profiles import detect, parameters
-from runner import EXPERIMENTAL_KEMS, options, perf_control, server_command
+from runner import EXPERIMENTAL_KEMS, client_command, options, perf_control, server_command
 
 
 class Methods(unittest.TestCase):
@@ -26,6 +26,22 @@ class Methods(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_mqttsn_client_selection(self):
+        for stack, directory in [(None, "paho-mqttsn-pqc-clients"), ("wolfmqtt", "pq-mqtt-sn-clients")]:
+            for role in ("pub", "sub"):
+                args = ["runner", "mqttsn", "client", "-n", "2", "-role", role, "-sec-mode", "pki"]
+                settings = {"BENCH_CERT_ML_DSA_65": "cert;key;ca", "BENCH_QOS": "1"}
+                if stack:
+                    settings["BENCH_MQTTSN_CLIENT"] = stack
+                with self.subTest(stack=stack, role=role), patch.dict(os.environ, settings, clear=True), \
+                        patch.object(sys, "argv", args):
+                    a = options()
+                    self.assertEqual(a.mqttsn_client, stack or "paho")
+                    cmd = client_command(a)
+                    self.assertEqual(cmd[0].parts[-4:], (directory, "build", "bin", "sn-" + role))
+                    flags = ["-q", "1"] if role == "pub" else []
+                    self.assertEqual(cmd[1:], ["-h", "127.0.0.1", "-p", "10000", *flags, "-t", "-A", "ca"])
 
     @patch("runner.socket.create_connection")
     def test_mqttsn_gateway_selection(self, connection):
@@ -169,6 +185,10 @@ class Methods(unittest.TestCase):
         row = measure()
         self.assertEqual((row.handshake_success_rate, row.first_success_rate, row.first_timeouts), (1,0,1))
         self.assertEqual((row.gross_j_per_operation, row.incremental_j_per_operation), (40,10))
+        data.update(mqttsn_client="paho", mqttsn_version="1.2")
+        (folder/name).write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Mixed MQTT-SN"):
+            measure()
         attempts.pop()
         self.assertTrue(pd.isna(measure().gross_j_per_operation))
         (folder/attempts[0]["outcome"]).unlink()
@@ -177,7 +197,7 @@ class Methods(unittest.TestCase):
     def test_cli_guards(self):
         for flags in [["-deadline", "0.00"], ["-attempts", "0"], ["-seed", "a"], ["-messages", "2", "-s", "4"],
                       ["-messages", "2", "-protocol", "mqttsn"], ["-qos", "1"],
-                      ["-gateway-wakeup", "busy"]]:
+                      ["-gateway-wakeup", "busy"], ["-protocol", "mqttsn", "-mqttsn-client", "2.0"]]:
             p = subprocess.run([HERE/"run_benchmarks.sh", "-n", "1", "-y", *flags],
                                capture_output=True, timeout=4)
             self.assertNotEqual(p.returncode, 0)

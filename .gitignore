@@ -6,6 +6,7 @@ wolfssl/
 wolfMQTT/
 paho-mqttsn-gateway/
 pq-mqtt-sn-clients/
+paho-mqttsn-pqc-clients/
 
 check_*
 config.local.env

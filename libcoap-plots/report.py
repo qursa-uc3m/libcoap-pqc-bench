@@ -47,6 +47,7 @@ def summarize(paths, runs):
     return dict(scenario=fields["scenario"], resource=meta.get("resource") or fields["scenario"],
                 configuration=label, mode=mode, group=group, certificate=fields["cert"],
                 negotiated=meta.get("negotiated"), backend=meta.get("backend") or "historical",
+                mqttsn_client=meta.get("mqttsn_client"), mqttsn_version=meta.get("mqttsn_version"),
                 energy_source=meta.get("energy"), clients=fields["n"], runs=len(runs),
                 samples=len(times), median_ms=np.median(times), mean_ms=times.mean(),
                 ci95_low_ms=times.mean()-half, ci95_high_ms=times.mean()+half,
@@ -180,7 +181,9 @@ def report(session, output=None):
     if metadata.get("Energy source") == "codecarbon" and metadata["Energy Measurement"] == "true":
         text += ["CodeCarbon estimates local machine energy. Short runs include sampling overhead.", ""]
     if protocol == "mqttsn":
-        text += ["The QoS 0 publisher includes a 1 ms drain interval before socket close.", ""]
+        client = metadata.get("MQTT-SN client", "wolfmqtt")
+        text += [f"MQTT-SN 1.2 client implementation is `{client}`. "
+                 "The QoS 0 publisher includes a 1 ms drain interval before socket close.", ""]
     if metadata.get("PKI KEM backend") == "liboqs":
         text += ["liboqs handles the ML-KEM operations. Times include key conversion. "
                  "Signatures and any hybrid elliptic-curve operations use wolfSSL.", ""]

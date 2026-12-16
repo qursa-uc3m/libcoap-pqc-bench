@@ -49,6 +49,7 @@ MAX_RETRIES=1
 BENCH_SEED=1
 BENCH_MESSAGES=${BENCH_MESSAGES:-1}
 BENCH_GATEWAY_WAKEUP=${BENCH_GATEWAY_WAKEUP:-eventfd}
+export BENCH_MQTTSN_CLIENT=${BENCH_MQTTSN_CLIENT:-paho}
 BENCH_QOS=0
 export BENCH_DEADLINE=""
 export BENCH_QOS BENCH_MESSAGES BENCH_GATEWAY_WAKEUP BENCH_TRACE_SEED BENCH_OUTCOME
@@ -84,7 +85,8 @@ show_help() {
     echo "Protocol selection:"
     echo "  -protocol PROTOCOL    Protocol to benchmark [coap|mqttsn] (default: coap)"
     echo "                        coap: CoAP over DTLS (libcoap)"
-    echo "                        mqttsn: MQTT-SN over DTLS (paho gateway + wolfMQTT clients)"
+    echo "                        mqttsn: MQTT-SN 1.2 via the Paho gateway"
+    echo "  -mqttsn-client STACK  paho (default) or wolfmqtt"
     echo
     echo "Optional arguments:"
     echo "  -s TIME               Time for observer mode in seconds (enables observer mode)"
@@ -183,8 +185,9 @@ check_dependencies() {
             [[ -s $REPO_ROOT/pskeys/active_psk.txt ]] || fail "Activate a PSK first"
         fi
     else
+        source "$BENCHMARK_SCRIPT_DIR/mqttsn-client.sh"
         for tool in pub sub; do
-            [[ -x $REPO_ROOT/pq-mqtt-sn-clients/build/bin/sn-$tool ]] || fail "Install MQTT-SN clients"
+            [[ -x $REPO_ROOT/$mqttsn_client_dir/build/bin/sn-$tool ]] || fail "Run scripts/install_mqttsn_clients.sh $BENCH_MQTTSN_CLIENT"
         done
     fi
     if [[ $BACKEND == liboqs ]]; then
@@ -367,6 +370,7 @@ while [[ $# -gt 0 ]]; do
         *) [[ $# -ge 2 && -n $2 && $2 != -* ]] || fail "Missing value for $1" ;;
     esac
     case $1 in
+        -mqttsn-client) BENCH_MQTTSN_CLIENT=$2; shift 2 ;;
         -qos) BENCH_QOS=$2; shift 2 ;;
         -seed) BENCH_SEED=$2; shift 2 ;;
         -messages) BENCH_MESSAGES=$2; shift 2 ;;
@@ -707,6 +711,10 @@ mkdir -p "$SESSION_DIR"
 METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
 {
     echo "Seed: $BENCH_SEED"
+    if [[ $PROTOCOL == mqttsn ]]; then
+        echo "MQTT-SN client: $BENCH_MQTTSN_CLIENT"
+        echo "MQTT-SN version: 1.2"
+    fi
     echo "Publish QoS: $BENCH_QOS"
     echo "Messages per session: $BENCH_MESSAGES"
     echo "Client deadline: ${BENCH_DEADLINE:-protocol default}"
@@ -730,7 +738,7 @@ METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
     echo "Resources: $RESOURCES"
     echo "Async delay: $ASYNC_DELAY"
     echo "Client authentication: $CLIENT_AUTH"
-    for dir in . wolfssl liboqs libcoap wolfMQTT paho-mqttsn-gateway pq-mqtt-sn-clients; do
+    for dir in . wolfssl liboqs libcoap wolfMQTT paho-mqttsn-gateway paho-mqttsn-pqc-clients pq-mqtt-sn-clients; do
         [[ ! -e $REPO_ROOT/$dir/.git ]] || echo "$dir revision: $(git -C "$REPO_ROOT/$dir" rev-parse HEAD)"
     done
     echo "Energy Measurement: $MEASURE_ENERGY"

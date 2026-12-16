@@ -27,7 +27,7 @@ build_gateway() {
         require_wolfssl
         install_oqs_header
         args+=(-DSSL_LIB=wolfssl -DWOLFSSL_GROUPS="${ALL_GROUPS//,/:}"
-               -DWOLFSSL_CONTEXT_SOURCE="$REPO_ROOT/benchmark/oqs/gateway-context.cpp"
+               -DWOLFSSL_CONTEXT_SOURCE="$REPO_ROOT/benchmark/oqs/mqttsn-context.cpp"
                -DWOLFSSL_LIBRARY="$PREFIX/lib/libwolfssl.so" -DWOLFSSL_INCLUDE_DIR="$PREFIX/include")
     else
         args+=(-DSSL_LIB=openssl)

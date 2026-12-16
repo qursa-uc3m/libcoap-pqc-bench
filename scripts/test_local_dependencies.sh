@@ -9,7 +9,12 @@ validate_cert_files "$signature"
 IFS=';' read -r cert key ca <<< "$(get_cert_paths "$signature")"
 coap="$root/libcoap/build/bin"
 gateway="$root/paho-mqttsn-gateway/MQTTSNGateway/bin-dtls/MQTT-SNGateway"
-clients="$root/pq-mqtt-sn-clients/build/bin"
+source "$root/benchmark/mqttsn-client.sh"
+clients="$root/$mqttsn_client_dir/build/bin"
+if [[ ${BENCH_MQTTSN_CLIENT:-paho} == paho && -x "$root/pq-mqtt-sn-clients/build/bin/sn-pub" ]]; then
+    python3 "$root/$mqttsn_client_dir/tests/wire.py" "$root/pq-mqtt-sn-clients/build/bin" \
+        Wire.test_publish Wire.test_subscribe
+fi
 export BENCH_DATA_DIR
 BENCH_DATA_DIR=$(mktemp -d)
 cd "$BENCH_DATA_DIR"
