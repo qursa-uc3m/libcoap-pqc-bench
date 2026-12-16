@@ -5,7 +5,7 @@ Measure the time, traffic, server CPU cycles and energy required for CoAP and MQ
 | Protocol | Implementation | Security | Scenarios |
 |---|---|---|---|
 | CoAP | libcoap + wolfSSL | DTLS 1.3 PKI or PSK, plain UDP | A confirmable GET, B delayed response or Observe, C non-confirmable GET |
-| MQTT-SN | wolfMQTT clients + Paho gateway + MQTT broker | DTLS 1.3 PKI, plain UDP | Publisher and subscriber sessions |
+| MQTT-SN 1.2 | wolfMQTT clients + Paho gateway + MQTT broker | DTLS 1.3 PKI, plain UDP | Publisher and subscriber sessions |
 
 Both protocols share a local wolfSSL installation. PKI defaults to **native ML-KEM-768 and ML-DSA-65**. To compare KEM families, use the [experimental DTLS build](#experimental-dtls-groups) for HQC and FrodoKEM. The optional ML-KEM callback provides a separate implementation comparison.
 
@@ -39,7 +39,7 @@ Run the common build once, then the commands for the protocols you need. For HQC
 ./scripts/install_mqttsn_clients.sh
 ```
 
-The CoAP installer puts the binaries in `libcoap/build/bin`. The optional `--custom-server` sets the initial example resource size to 500 bytes. The gateway installer builds separate UDP and DTLS binaries. MQTT-SN needs a running broker on the gateway host, by default `127.0.0.1:1883`.
+The CoAP installer puts the binaries in `libcoap/build/bin`. The optional `--custom-server` sets the initial example resource size to 500 bytes. The [gateway installer](scripts/install_paho_mqttsn_gateway.sh) builds separate UDP and DTLS binaries for MQTT-SN 1.2 and 2.0. The workloads use 1.2 with wolfMQTT v2.2.0. See the [gateway notes](benchmark/mqttsn-gateway-config/README.md) for upgrades and the separate 2.0 connectivity check. MQTT-SN needs a running broker on the gateway host, by default `127.0.0.1:1883`.
 
 ### Prepare security material
 
@@ -165,7 +165,7 @@ tshark -r traffic.pcapng -d udp.port==5684,dtls -Y dtls.handshake.extensions_key
 
 ### ML-KEM implementation control
 
-Both ML-KEM backends work with unmodified upstream wolfSSL and with the experimental build. The [libcoap integration](benchmark/libcoap-patches/benchmark.patch), [wolfMQTT clients](benchmark/mqttsn-clients-patches/wolfssl.patch) and [Paho gateway](benchmark/mqttsn-gateway-config/fragmented-hello.patch) call [`bench_kem_init`](benchmark/oqs/bench_oqs.h) when creating their DTLS contexts.
+Both ML-KEM backends work with unmodified upstream wolfSSL and with the experimental build. The [libcoap integration](benchmark/libcoap-patches/benchmark.patch), [wolfMQTT clients](benchmark/mqttsn-clients-patches/wolfssl.patch) and [Paho context hook](benchmark/oqs/gateway-context.cpp) call [`bench_kem_init`](benchmark/oqs/bench_oqs.h) when creating their DTLS contexts.
 
 - `-backend native` leaves ML-KEM with wolfCrypt.
 - `-backend liboqs` loads `.deps/local/lib/bench_oqs.so` on both endpoints. The [benchmark wrapper](benchmark/oqs/adapter.c) registers [wolfssl-oqs-callback](https://github.com/qursa-uc3m/wolfssl-oqs-callback) and logs successful operations. The external callback converts keys and draws fresh randomness from wolfCrypt. The client calls liboqs for key generation and decapsulation, and the server or gateway calls it for encapsulation.
@@ -205,7 +205,7 @@ Set `OQS_ALGORITHMS` to a semicolon-separated liboqs CMake list to select other 
 | wolfSSL | v5.9.4-stable | Shared DTLS and wolfCrypt implementation |
 | libcoap | `0e4d7650` on develop | CoAP client and server |
 | wolfMQTT | v2.2.0 | MQTT-SN client library |
-| QURSA Paho gateway | `102f690` | MQTT-SN to MQTT gateway |
+| QURSA Paho gateway | [`8a7bb20`](https://github.com/qursa-uc3m/paho.mqtt-sn.embedded-c.wolfssl-pq/tree/8a7bb20674d48dec1838777bb410ddb86d46bc30) | MQTT-SN 1.2 workloads and 2.0 connectivity checks |
 | QURSA clients | `8ab2a4b` | Publisher and subscriber with timing hooks |
 | OpenSSL | 3.6.5 | Certificate generation |
 | liboqs | 0.17.0 | Experimental DTLS groups, ML-KEM adapter, certificate provider and primitive tests |

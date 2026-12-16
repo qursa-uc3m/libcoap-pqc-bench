@@ -1,19 +1,13 @@
-# MQTT-SN Gateway Configuration Templates
+# MQTT-SN gateway integration
 
-This directory contains configuration templates for the MQTT-SN gateway used in PQC benchmarking.
+The [pinned research fork](https://github.com/qursa-uc3m/paho.mqtt-sn.embedded-c.wolfssl-pq/tree/8a7bb20674d48dec1838777bb410ddb86d46bc30) merges Paho develop at [4c9da82](https://github.com/eclipse-paho/paho.mqtt-sn.embedded-c/tree/4c9da82f6d5ae3abf55777d0fcc432aff1018217). Both versions compile the same wolfSSL transport. Each gateway has its own packet parser. The timed workloads use the 1.2 gateway because wolfMQTT 2.2.0 speaks MQTT-SN 1.2.
 
-## Files
+| Gateway | Installed binaries below `paho-mqttsn-gateway/` | Use |
+|---|---|---|
+| MQTT-SN 1.2 | `MQTTSNGateway/bin-{udp,dtls}/MQTT-SNGateway` | Publisher and subscriber scenarios |
+| MQTT-SN 2.0 | `MQTTSN2Gateway/bin-{udp,dtls}/MQTT-SN2Gateway` | Experimental CONNECT probe only |
 
-| File | Description |
-|------|-------------|
-| `gateway.conf` | Main gateway configuration with dynamic certificate placeholders |
-| `clients.conf` | Client configuration template |
-| `fragmented-hello.patch` | Route each peer's DTLS handshake on its own connected socket |
-| `broker-wakeup.patch` | Signal broker socket changes to the Linux receiver with eventfd. Use `-gateway-wakeup poll` for the scheduling control. |
-| `listener.patch` | Keep new IPv4 peers on the listener during per-client socket setup. |
-| `experimental-groups.patch` | Allow the runner to select private-use groups for a single gateway process |
-
-See the [gateway control rationale](../METHODOLOGY.md#gateway-scheduling-control) for scheduling and receive-path assumptions.
+The [scheduling control](../METHODOLOGY.md#gateway-scheduling-control) uses `-gateway-wakeup eventfd` or `-gateway-wakeup poll`. The runner maps this to `MQTTSN_BROKER_WAKEUP` and sets `MQTTSN_DTLS_BIND` to the local IPv4 listener address.
 
 ## DTLS and concurrent clients
 
@@ -23,7 +17,21 @@ The server wrapper renders `gateway.conf` in a private temporary directory. It s
 
 ## Installation
 
-The installer copies the templates, applies the DTLS patches and configures the gateway with the default group list from `benchmark/groups.sh`. This includes classical groups for comparison runs. Rebuild the gateway after changing the default list. For [experimental DTLS groups](../../README.md#experimental-dtls-groups), the runner sets `BENCH_GATEWAY_GROUPS` only on the gateway process. Both peers need the experimental wolfSSL build.
+Run `./scripts/install_paho_mqttsn_gateway.sh both` after installing wolfSSL. The previous installer modified tracked gateway files. If upgrading a patched checkout, move the entire `paho-mqttsn-gateway` directory to a backup location first. The new installer preserves local changes and applies no patches.
+
+The installer copies `gateway.conf` and `clients.conf`, sets the default groups from [groups.sh](../groups.sh) and passes the [application context hook](../oqs/gateway-context.cpp) to CMake. Native runs leave wolfCrypt in control. The ML-KEM comparison registers a liboqs callback. For [experimental groups](../../README.md#experimental-dtls-groups), the runner sets `MQTTSN_DTLS_GROUPS` on the gateway process. Both peers need the experimental wolfSSL build.
+
+### Check both wire formats
+
+Run on a Linux test host with Mosquitto and the OpenSSL command-line tools installed. The probe checks the group on both peers, verifies the gateway certificate and requires a successful CONNACK for each protocol version. It uses temporary ECDSA credentials and a separate test client. It does not generate benchmark results.
+
+```bash
+cd paho-mqttsn-gateway
+cmake --build build.gateway.dtls --target dtls-connect
+tests/dtls-smoke.sh build.gateway.dtls
+# With experimental wolfSSL installed
+tests/dtls-smoke.sh build.gateway.dtls HQC_1
+```
 
 ## Usage
 

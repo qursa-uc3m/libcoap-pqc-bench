@@ -63,7 +63,6 @@ def options():
         p.error("Publish QoS must be 0 or 1")
     if a.gateway_wakeup not in ("poll", "eventfd"):
         p.error("Invalid gateway wakeup")
-    env["BENCH_GATEWAY_WAKEUP"] = a.gateway_wakeup
     a.require_perf |= env.get("BENCH_REQUIRE_PERF") == "true"
     a.coap = a.protocol == "coap"
     a.pki = a.sec_mode == "pki"
@@ -135,7 +134,12 @@ def server_command(a, work):
             cmd += ["-k", a.psk]
         return cmd
 
-    env["BENCH_GATEWAY_BIND"] = socket.gethostbyname(a.host)
+    # Select the 1.2 executable explicitly. The 2.0 gateway has a different wire format.
+    env["MQTTSN_BROKER_WAKEUP"] = a.gateway_wakeup
+    env["MQTTSN_DTLS_BIND"] = socket.gethostbyname(a.host)
+    env.pop("MQTTSN_DTLS_GROUPS", None)
+    if a.backend == "oqs-experimental":
+        env["MQTTSN_DTLS_GROUPS"] = ":".join(EXPERIMENTAL_KEMS)
     gateway = ROOT / "paho-mqttsn-gateway/MQTTSNGateway"
     binary = gateway / ("bin-dtls" if a.pki else "bin-udp") / "MQTT-SNGateway"
     template = HERE / "mqttsn-gateway-config"
@@ -180,9 +184,8 @@ def perf_control(controls, command):
 
 def serve(a, work):
     env.pop("COAP_WOLFSSL_GROUPS", None)
-    env.pop("BENCH_GATEWAY_GROUPS", None)
-    if a.backend == "oqs-experimental":
-        env["COAP_WOLFSSL_GROUPS" if a.coap else "BENCH_GATEWAY_GROUPS"] = ":".join(EXPERIMENTAL_KEMS)
+    if a.coap and a.backend == "oqs-experimental":
+        env["COAP_WOLFSSL_GROUPS"] = ":".join(EXPERIMENTAL_KEMS)
     cmd = server_command(a, work)
     binary = Path(cmd[0])
     if listening(a.port):

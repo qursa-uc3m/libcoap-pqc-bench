@@ -18,7 +18,7 @@ from energy.windows import integrate, summarize
 from observations import client_result, observe_trace, record_counts, traffic
 from outcomes import write_outcomes
 from profiles import detect, parameters
-from runner import perf_control
+from runner import EXPERIMENTAL_KEMS, options, perf_control, server_command
 
 
 class Methods(unittest.TestCase):
@@ -26,6 +26,30 @@ class Methods(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    @patch("runner.socket.create_connection")
+    def test_mqttsn_gateway_selection(self, connection):
+        for mode, backend, wake, transport in [
+            ("pki", "oqs-experimental", "eventfd", "dtls"),
+            ("pki", "liboqs", "poll", "dtls"),
+            ("nosec", "native", "eventfd", "udp"),
+        ]:
+            args = ["runner", "mqttsn", "server", "-sec-mode", mode,
+                    "-backend", backend, "--gateway-wakeup", wake]
+            settings = {"BENCH_CERT_ML_DSA_65": "cert;key;ca", "MQTTSN_DTLS_GROUPS": "stale"}
+            with self.subTest(backend=backend), patch.dict(os.environ, settings, clear=True), \
+                    patch.object(sys, "argv", args), patch("runner.check_groups_build"):
+                command = server_command(options(), self.root)
+                self.assertEqual(command[0].parts[-3:], ("MQTTSNGateway", "bin-" + transport, "MQTT-SNGateway"))
+                self.assertEqual(os.environ["MQTTSN_BROKER_WAKEUP"], wake)
+                self.assertEqual(os.environ["MQTTSN_DTLS_BIND"], "127.0.0.1")
+                if backend == "oqs-experimental":
+                    self.assertEqual(os.environ["MQTTSN_DTLS_GROUPS"], ":".join(EXPERIMENTAL_KEMS))
+                    self.assertNotIn("BENCH_KEM_BACKEND", os.environ)
+                else:
+                    self.assertNotIn("MQTTSN_DTLS_GROUPS", os.environ)
+                    self.assertEqual(os.environ["BENCH_KEM_BACKEND"], backend)
+        self.assertEqual(connection.call_count, 3)
 
     def test_perf_control(self):
         read, ctl = os.pipe()

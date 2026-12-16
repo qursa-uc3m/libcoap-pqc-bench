@@ -16,6 +16,7 @@ cd "$BENCH_DATA_DIR"
 pids=()
 gateway_pid=
 backend=${BENCH_KEM_BACKEND:-native}
+unset MQTTSN_DTLS_GROUPS
 case "$backend" in
     native) ;;
     liboqs)
@@ -27,7 +28,7 @@ case "$backend" in
         # These groups call liboqs directly, without the ML-KEM callback.
         unset BENCH_KEM_BACKEND
         export COAP_WOLFSSL_GROUPS=${ALL_GROUPS//,/:}
-        export BENCH_GATEWAY_GROUPS=$COAP_WOLFSSL_GROUPS
+        export MQTTSN_DTLS_GROUPS=$COAP_WOLFSSL_GROUPS
         ;;
     *) echo "Invalid KEM backend $backend" >&2; exit 1 ;;
 esac
@@ -70,7 +71,7 @@ sed -e 's/^BrokerPortNo=.*/BrokerPortNo=31883/' \
     -e "s|^DtlsCertsKey=.*|DtlsCertsKey=$cert|" \
     -e "s|^DtlsPrivKey=.*|DtlsPrivKey=$key|" \
     "$root/benchmark/mqttsn-gateway-config/gateway.conf" > gateway.conf
-BENCH_GATEWAY_BIND=127.0.0.1 "$gateway" -f "$PWD/gateway.conf" >gateway.log 2>&1 &
+MQTTSN_DTLS_BIND=127.0.0.1 MQTTSN_DTLS_TRACE=1 "$gateway" -f "$PWD/gateway.conf" >gateway.log 2>&1 &
 gateway_pid=$!
 pids+=("$gateway_pid")
 sleep 1
@@ -86,6 +87,7 @@ for group in "${groups[@]}"; do
     grep -Fq 'c:2.05' coap.log
     MQTT_WOLFSSL_GROUPS="$group" timeout 10 "$clients/sn-pub" \
         -h 127.0.0.1 -p 31000 -t -A "$ca" >mqtt.log 2>&1
+    grep -Fq "DTLS accepted version=DTLSv1.3 group=$expected " gateway.log
     for log in coap.log mqtt.log; do
         grep -Fq "Negotiated DTLSv1.3 group $expected" "$log"
         if [[ $backend == liboqs ]]; then
