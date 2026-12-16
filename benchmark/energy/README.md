@@ -1,138 +1,108 @@
-# Energy monitoring
+# Measuring energy with an FNIRSI USB meter
 
-Enable energy monitoring with `-energy`. The controller starts the monitor before launching clients and requests a final reading after the last client exits. Energy is one observation per run. It includes scheduling and sampling overhead.
+For Raspberry Pi runs, put the meter **in the Pi's power path** and read it from the **controller** that runs the clients. The meter records the entire Pi's supply, including idle power, the OS and any broker on that Pi. One run produces one energy observation for the whole client batch.
 
-- Local development uses CodeCarbon for a whole-machine estimate. Hardware support and sampling intervals affect accuracy, particularly for very short sessions.
-- With `-rasp -energy`, the controller reads an FNIRSI USB meter measuring the Pi's supply. Confirm that the meter is visible and reporting valid samples before collecting results.
+| Run mode | Default source | What it covers |
+|---|---|---|
+| `-rasp -energy` | FNIRSI | Pi supply during the batch |
+| Local `-energy` | CodeCarbon | Controller estimate, including local client and server processes |
+| Neither energy flag nor environment override | Disabled | No energy samples |
 
-Use the controller environment (Python 3.10+). Run the remaining examples from `benchmark/` after activating the environment.
+Keep estimates and metered observations in separate datasets. Run all commands below from the repository root on the controller.
+
+## 1. Connect the meter
+
+1. Connect the Pi's power supply to the meter input and its output to the Pi. Check the input/output markings for your model. Keep the same supply and cables across runs.
+2. Connect the meter's USB data interface to the controller with a data-capable cable. Ensure the Pi has no other power source bypassing the meter.
+3. Connect only one supported meter. The [FNIRSI backend](fnirsi_backend.py) opens the first matching HID device.
+
+| Model recognized by the backend | USB vendor ID | USB product ID |
+|---|---|---|
+| FNB58 | `2e3c` | `5558` |
+| FNB48S | `2e3c` | `0049` |
+| FNB48 | `0483` | `003a` |
+| C1 | `0483` | `003b` |
+
+## 2. Prepare the controller
+
+Use Python 3.10 or later. Skip environment creation if you already completed the [project setup](../../README.md#quick-start-on-linux).
 
 ```bash
+python3 -m venv .bench-env
 source .bench-env/bin/activate
-cd benchmark
-python energy_monitor.py --backend codecarbon --duration 30 --output ./test
-python energy_monitor.py --backend fnirsi --duration 30 --output ./meter
+python -m pip install -r benchmark/requirements.txt
+python -c 'import hid, crc, numpy, pandas'
+python benchmark/energy_monitor.py --list-devices
 ```
 
-## FNIRSI USB power meter setup
+The Python package `hidapi` provides the `hid` import. The standalone monitor defaults to FNIRSI. Look for your meter's vendor and product IDs. On Linux, `lsusb` (from `usbutils`) can also confirm that the USB device is present.
 
-Install `benchmark/requirements.txt` on the controller. Check access to the meter's HID device with your local administrator. On Linux a device-specific udev rule can grant access to the active user. For an FNB58, verify the USB identifiers before installing a rule such as the following in `/etc/udev/rules.d/70-fnirsi.rules`.
+## 3. Configure Linux access once
+
+If the five-second test below works as your normal user, skip this step. For a local desktop session, use a device-specific udev rule. The following example assumes you verified an FNB58 with `lsusb -d 2e3c:5558`.
+
+```bash
+sudoedit /etc/udev/rules.d/70-fnirsi.rules
+```
+
+Add the line below, substituting both IDs from the table for other models.
 
 ```text
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="5558", TAG+="uaccess"
 ```
 
-Reload udev rules and reconnect the meter.
-
-## Verifying the Setup
-
-### 1. Check Device Detection
-
-First, verify that your power meter is properly detected:
-
 ```bash
-python energy_monitor.py --list-devices
+sudo udevadm control --reload-rules
 ```
 
-You should see your FNB58 meter listed with VID/PID `2e3c:5558` and possibly its manufacturer and product name.
+Reconnect the meter's **data cable** to the controller. Leave the Pi's supply connected. For an SSH-only controller or a service account, arrange access to the matching device with a dedicated group and mode `0660` if the active-session rule does not apply. Avoid granting access to every HID device.
 
-For a simpler check:
-
-```bash
-python energy_monitor.py --identify
-```
-
-This should display "Found FNB58 USB power meter" if the device is connected properly.
-
-## Using the Script
-
-### Basic Usage
-
-Here are some common usage scenarios:
-
-#### 1. Short Measurement Test (5 seconds)
+## 4. Verify live samples before benchmarking
 
 ```bash
-# Create directory for results
-mkdir -p ./bench-tests
-
-# Run a 5-second test
-python energy_monitor.py --duration 5 --output ./bench-tests/TEST1
+python benchmark/energy_monitor.py --identify
+out=$(mktemp -d)
+echo "Writing meter test to $out"
+python benchmark/energy_monitor.py --backend fnirsi --duration 5 --output "$out/meter"
+head -n 5 "$out/meter_raw.csv"
+cat "$out/meter.csv"
 ```
 
-This will create:
-- `./bench-tests/TEST1_raw.csv` (detailed measurements)
-- `./bench-tests/TEST1.csv` (summary data)
+For an FNB58, identification prints `Found FNB58 USB power meter`. Identification checks enumeration only. The timed test must also open the device, collect samples and exit successfully. With the Pi powered, check for plausible voltage and current, increasing cumulative energy and readings consistent with the meter display.
 
-#### 2. Run with Verbose Output
+- `meter_raw.csv` is comma-separated. It records sample number, timestamp, elapsed seconds, voltage (V), current (A), power (W), smoothed temperature (°C) and cumulative energy (W·s, equivalent to joules).
+- `meter.csv` is semicolon-separated. The first row after the dashed separator contains peak voltage and current, mean power, final smoothed temperature, maximum power and total energy (Wh). Compare the last raw energy value divided by 3,600 with the total in Wh.
+- The decoder assumes 100 samples/s and four samples per packet. Expect roughly 500 samples in five seconds. A large shortfall warrants investigation before collecting a dataset. The integration uses a fixed 10 ms per sample, so gaps can undercount energy.
+
+## 5. Measure a benchmark
+
+Complete the [Raspberry Pi setup](../../README.md#raspberry-pi) first. Stop any standalone monitor before starting the suite. This example runs three batches of five sequential CoAP clients.
 
 ```bash
-python energy_monitor.py --duration 10 --verbose --output ./bench-tests/TEST2
+./benchmark/run_benchmarks.sh -protocol coap -rasp -energy -n 5 \
+  -security pki -scenarios A -groups ML_KEM_768 -signatures ML_DSA_65 \
+  -iterations 3 -report -y
 ```
 
-#### 3. Continuous Monitoring (until Ctrl+C)
+The same flags work with `-protocol mqttsn -scenarios pub,sub` and a running broker. The controller waits for the first valid packet before starting clients and signals the monitor to stop after the last client exits. The measurement includes sampling overhead, scheduling and pauses between clients. For short exchanges, use a sufficiently long batch and keep the client count and scheduling fixed across comparisons.
 
-```bash
-python energy_monitor.py --verbose --output ./bench-tests/continuous_test
-```
+Find the raw samples and summary under `benchmark/data/raw/<protocol>/<session>/iter_<N>/energy-data/`. The suite merges the summary automatically. Inspect `attempts/<run>/<attempt>/energy.log` in the same iteration for startup failures or sample counts. The [report](../../libcoap-plots/README.md) expresses energy in **mWh per batch**. Use repeated batches to assess variation between runs.
 
-See `python energy_monitor.py --help` for options.
+## Standalone options and troubleshooting
 
-### Integrating with Benchmark Tests
+| Option | Use |
+|---|---|
+| `--backend fnirsi` or `--backend codecarbon` | Select the source explicitly. Use `--backend codecarbon --identify` for local availability checks. |
+| `--list-devices`, `--identify` | List HID devices or identify the first supported meter. |
+| `--duration 30`, `--output PATH` | Measure for 30 seconds and supply a filename prefix without an extension. Omit duration to run until Ctrl+C. |
+| `--verbose`, `--retry 5` | Enable diagnostics or increase device open attempts from three to five. |
+| `--crc` | Enable packet checksum verification. Check the sample count again. |
+| `--alpha 0.9` | Set temperature smoothing. This does not smooth power readings. |
+| `--force-reset` | Attempt a USB reset before opening the meter. This can request elevated access. Use only outside a run. |
+| `--merge ENERGY.csv --benchmark RESULT.csv` | Manually merge a matching summary into a single run CSV **in place**. Work on a copy. |
 
-To merge energy data with benchmark results:
+- **No device listed** — check the cable, data port and USB IDs. Verify the controller can see the meter outside any VM or container.
+- **Identified but cannot open** — close other readers, check the permissions on the matching `/dev/hidraw*` node and reconnect the data cable after reloading the rule. Retry the timed test as the benchmark user.
+- **Empty or intermittent readings** — verify the Pi is drawing power through the meter. Check for USB disconnects and repeat the standalone test with `--verbose`. The backend fails if it records no samples or reaches five consecutive read or decoding errors.
 
-```bash
-python energy_monitor.py --merge ./bench-tests/TEST1.csv --benchmark ./bench-data/benchmark_results.csv
-```
-
-This will add energy-related columns (Power, Max Power, Energy) to the benchmark results file.
-
-## Understanding the Output
-
-The script generates two main files:
-
-1. **Raw Data File** (`TEST1_raw.csv`):
-   - Sample count
-   - Timestamp
-   - Elapsed time
-   - Voltage (V)
-   - Current (A)
-   - Power (W)
-   - Temperature (°C)
-   - Energy (Ws)
-
-2. **Summary File** (`TEST1.csv`):
-   - Timestamp
-   - Voltage
-   - Current
-   - Power
-   - Temperature
-   - Power (W)
-   - Max Power (W)
-   - Energy (Wh)
-   - Standard deviations
-
-The summary file is formatted with semicolon delimiters for compatibility with the benchmarking system.
-
-## Troubleshooting
-
-1. **Permission errors**: 
-   - Ensure the udev rules are set up correctly
-   - Reconnect the device after setting up the rules
-   - Check that your user has proper permissions
-
-2. **Device not found**:
-   - Check if the meter appears in `--list-devices` output
-   - Ensure the device is properly powered and connected
-   - Try a different USB port
-
-3. **Connection fails after multiple attempts**:
-   - Try using the `--force-reset` option to reset the USB device
-   - Increase the retry attempts using `--retry 5`
-   - Physically disconnect and reconnect the device
-
-4. **Inconsistent readings**:
-   - Ensure nothing else is using the device
-   - Check your USB cables for damage
-   - Try enabling CRC checks with the `--crc` option
+See `python benchmark/energy_monitor.py --help` for the full interface, including synchronization options used by the runner.

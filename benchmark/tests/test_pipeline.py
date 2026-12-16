@@ -65,6 +65,35 @@ class Pipeline(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 verify(args, self.root, group)
 
+    def test_backend_and_kem_must_match_at_both_ends(self):
+        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="liboqs")
+        client = self.root / "client.log"
+        server = self.root / "server.log"
+        for group, size in [("ML_KEM_768", 768), ("X25519MLKEM768", 768),
+                            ("SecP384r1MLKEM1024", 1024)]:
+            negotiated = f"Negotiated DTLSv1.3 group {group}\n"
+            client.write_text(negotiated + f"liboqs keygen ML-KEM-{size}\nliboqs decaps ML-KEM-{size}\n")
+            server.write_text(f"liboqs encaps ML-KEM-{size}\n")
+            self.assertEqual(verify(args, self.root, group), group)
+            server.write_text("liboqs encaps ML-KEM-512\n")
+            with self.assertRaisesRegex(RuntimeError, "encaps"):
+                verify(args, self.root, group)
+            server.write_text(f"liboqs encaps ML-KEM-{size}\n")
+            client.write_text(negotiated + f"liboqs keygen ML-KEM-512\nliboqs decaps ML-KEM-{size}\n")
+            with self.assertRaisesRegex(RuntimeError, "keygen"):
+                verify(args, self.root, group)
+
+    def test_native_rejects_adapter_activity(self):
+        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="native")
+        group = "ML_KEM_512"
+        (self.root / "client.log").write_text(f"Negotiated DTLSv1.3 group {group}\n")
+        server = self.root / "server.log"
+        server.write_text("liboqs encaps ML-KEM-512\n")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected liboqs"):
+            verify(args, self.root, group)
+        server.write_text("")
+        self.assertEqual(verify(args, self.root, group), group)
+
     def test_invalid_timing(self):
         bad = self.root / "times"
         out = self.root / "invalid.csv"

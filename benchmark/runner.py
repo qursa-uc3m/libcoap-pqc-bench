@@ -405,11 +405,21 @@ def verify(a, work, group):
         raise RuntimeError(f"Expected {a.n} consistent DTLS 1.3 negotiations, got {matches}")
     if a.pki and matches[0][1] != expected:
         raise RuntimeError(f"Requested {group}, negotiated {matches[0][1]}")
+    # A hybrid group names the classical component too. The callback logs
+    # only the ML-KEM primitive, e.g. X25519MLKEM768 uses ML-KEM-768.
+    server_log = (work / "server.log").read_text(errors="replace")
     if a.backend == "liboqs":
-        server_log = (work / "server.log").read_text(errors="replace")
+        size = re.search(r"ML_?KEM_?(512|768|1024)$", group)
+        if not size:
+            raise RuntimeError(f"No liboqs ML-KEM mapping for {group}")
+        kem = f"ML-KEM-{size[1]}"
         for log, operation in [(client, "keygen"), (client, "decaps"), (server_log, "encaps")]:
-            if log.count(f"liboqs {operation} ") < a.n:
-                raise RuntimeError(f"Missing liboqs {operation} evidence")
+            observed = re.findall(rf"liboqs {operation} (\S+)", log)
+            if len(observed) < a.n or set(observed) != {kem}:
+                raise RuntimeError(f"Expected at least {a.n} liboqs {operation} operations "
+                                   f"using {kem}, saw {len(observed)} with {set(observed)}")
+    elif any(re.search(r"liboqs (keygen|encaps|decaps) ", log) for log in (client, server_log)):
+        raise RuntimeError("Unexpected liboqs operations in native run")
     return matches[0][1]
 
 

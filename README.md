@@ -116,7 +116,25 @@ For new test credentials, run `./certs/generate_certs.sh --rasp` on the controll
 
 `-groups all` selects 16 groups with native wolfSSL or the six ML-KEM groups with liboqs. `-signatures all` selects all eight certificates. The sweep applies to PKI. NoSec and PSK controls run once per scenario and iteration. PSK uses the wolfSSL default group, which can be hybrid. Check the recorded negotiation before interpreting it as a baseline.
 
-The [optional adapter](benchmark/oqs/kem.c) routes ML-KEM key generation, encapsulation and decapsulation through liboqs using wolfCrypt callbacks. wolfSSL handles DTLS, certificates, signatures and the elliptic-curve component of hybrids. Measurements include key conversion and callback costs. The runner checks DTLS version, group and liboqs operations at both endpoints. Rebuild the adapter after changing wolfSSL.
+### How liboqs enters a DTLS handshake
+
+Both backends use the same upstream wolfSSL build. The [libcoap integration](benchmark/libcoap-patches/benchmark.patch), [wolfMQTT clients](benchmark/mqttsn-clients-patches/wolfssl.patch) and [Paho gateway](benchmark/mqttsn-gateway-config/fragmented-hello.patch) call [`bench_kem_init`](benchmark/oqs/bench_oqs.h) when creating their DTLS contexts.
+
+- `-backend native` leaves ML-KEM with wolfCrypt.
+- `-backend liboqs` loads `.deps/local/lib/bench_oqs.so` on both endpoints. [`kem.c`](benchmark/oqs/kem.c) registers a wolfCrypt callback and converts keys between the two libraries. The client calls liboqs for key generation and decapsulation, and the server or gateway calls it for encapsulation. Rebuild the adapter after changing wolfSSL.
+
+wolfSSL handles DTLS, certificate authentication, signatures and the elliptic-curve component of hybrids in both cases. Timings include callback, key conversion and logging overhead. Selecting an ML-DSA certificate does not exercise liboqs signing during DTLS.
+
+For a quick integration check, start a local broker for MQTT-SN and run the same one-client workloads with each backend.
+
+```bash
+for backend in native liboqs; do
+  ./benchmark/run_benchmarks.sh -protocol coap -scenarios A -n 1 -security pki -backend "$backend" -y
+  ./benchmark/run_benchmarks.sh -protocol mqttsn -scenarios pub,sub -n 1 -security pki -backend "$backend" -y
+done
+```
+
+In the [attempt directory](benchmark/README.md#inspect-results), check `client.log` for `Negotiated DTLSv1.3 group ML_KEM_768` in both runs. Only the liboqs run should show `liboqs keygen ML-KEM-768` and `liboqs decaps ML-KEM-768` there and `liboqs encaps ML-KEM-768` in `server.log`. The [runner](benchmark/runner.py) checks these operations against the requested group. The negotiated group alone cannot distinguish the two implementations.
 
 ### Other liboqs algorithms
 
