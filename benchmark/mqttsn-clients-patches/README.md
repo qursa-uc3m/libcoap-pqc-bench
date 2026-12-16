@@ -15,21 +15,7 @@ Subscriber client with identical timing hooks for consistent measurement across 
 
 ## Usage
 
-Copy these files to replace the originals in `pq-mqtt-sn-clients/src/` before building:
-
-```bash
-# Copy patched files
-cp benchmark/mqttsn-clients-patches/*.c pq-mqtt-sn-clients/src/
-
-# Rebuild clients
-cd pq-mqtt-sn-clients/build
-make
-```
-
-Or run the install script which applies patches automatically:
-```bash
-./scripts/install_mqttsn_clients.sh
-```
+Run `./scripts/install_mqttsn_clients.sh` from the repository root. It installs the timing hooks and applies `wolfssl.patch` to the common DTLS setup. The patch sets the gateway MTU, uses wolfMQTT's certificate checks and rejects invalid group lists. The build disables stdin polling for unattended clients.
 
 ## Environment Variables
 
@@ -39,7 +25,6 @@ The timing hooks respect:
 
 ## Comparison with CoAP Patches
 
-These patches mirror the approach in `libcoap-patches/coap-client.c`:
-- Same timing function signatures
-- Same output format (seconds with 3 decimal places)
+These patches mirror the approach in `libcoap-patches/benchmark.patch`:
+- Same output format (seconds with 9 decimal places)
 - Compatible with `bench-data-manager.py` processing

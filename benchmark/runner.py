@@ -1,0 +1,486 @@
+"""One configuration of the existing CoAP and MQTT-SN scenarios.
+
+The controller owns capture, clients and energy. The server (local or over
+SSH) needs only stdlib Python. Its control pipe also closes on disconnect.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+env = os.environ
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("protocol", choices=["coap", "mqttsn"])
+    p.add_argument("side", choices=["client", "server"])
+    p.add_argument("-sec-mode", choices=["pki", "psk", "nosec"], required=True)
+    p.add_argument("-cert-config", default="ML_DSA_65")
+    p.add_argument("-client-auth", choices=["yes", "no"], default="no")
+    p.add_argument("-rasp", action="store_true")
+    p.add_argument("-n", type=int)
+    p.add_argument("-role", choices=["pub", "sub"], default="pub")
+    p.add_argument("-r", default="time")
+    p.add_argument("-confirm", choices=["con", "non"], default="con")
+    p.add_argument("-s", type=int)
+    p.add_argument("-parallelization", choices=["background", "parallel"])
+    p.add_argument("-backend", choices=["native", "liboqs"], default=env.get("BENCH_KEM_BACKEND", "native"))
+    p.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--listen-host", help=argparse.SUPPRESS)
+    p.add_argument("--listen-port", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--require-perf", action="store_true", help=argparse.SUPPRESS)
+    a = p.parse_args()
+    a.require_perf |= env.get("BENCH_REQUIRE_PERF") == "true"
+    a.coap = a.protocol == "coap"
+    a.pki = a.sec_mode == "pki"
+    if a.side == "client" and (not a.n or a.n < 1):
+        p.error("Supply positive -n")
+    if a.s is not None and (a.s < 1 or not a.coap or a.r.startswith("async")):
+        p.error("Observe requires time or example_data and a positive duration")
+    if not re.fullmatch(r"time|async(?:\?[1-9]\d*)?|example_data", a.r):
+        p.error("Invalid resource")
+    if not a.coap and (a.sec_mode == "psk" or a.client_auth == "yes"):
+        p.error("MQTT-SN supports PKI (server authentication) or NoSec")
+    if a.pki:
+        paths = env.get("BENCH_CERT_" + a.cert_config)
+        if not paths:
+            p.error("Unknown certificate")
+        a.cert, a.key, a.ca = paths.split(";")
+    if a.sec_mode == "psk":
+        a.psk = (ROOT / "pskeys/active_psk.txt").read_text().strip()
+        if not a.psk:
+            p.error("Missing PSK")
+    if a.coap:
+        a.host = env["RASPBERRY_PI_IP"] if a.rasp else env["LOCAL_SERVER_ADDRESS"]
+        a.port = int(env["COAP_PORT" if a.sec_mode == "nosec" else "COAPS_PORT"])
+    else:
+        a.host = env["RASPBERRY_PI_IP"] if a.rasp else env.get("MQTTSN_GATEWAY_HOST", "127.0.0.1")
+        a.port = int(env.get("MQTTSN_GATEWAY_PORT", "10000"))
+    if a.managed:
+        a.host = a.listen_host or a.host
+        a.port = a.listen_port or a.port
+    if not a.pki:
+        a.backend = "native"
+    env["BENCH_KEM_BACKEND"] = a.backend
+    env["LC_ALL"] = "C"
+    return a
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def server_command(a, work):
+    if a.coap:
+        # libcoap binds DTLS on base port + 1.
+        port = a.port - int(a.sec_mode != "nosec")
+        cmd = [ROOT / "libcoap/build/bin/coap-server", "-A", a.host, "-p", str(port)]
+        if a.pki:
+            cmd += ["-c", a.cert, "-j", a.key]
+            cmd += ["-C", a.ca] if a.client_auth == "yes" else ["-n"]
+        elif a.sec_mode == "psk":
+            cmd += ["-k", a.psk]
+        return cmd
+
+    gateway = ROOT / "paho-mqttsn-gateway/MQTTSNGateway"
+    binary = gateway / ("bin-dtls" if a.pki else "bin-udp") / "MQTT-SNGateway"
+    template = HERE / "mqttsn-gateway-config"
+    settings = dict(BrokerName=env.get("MQTTSN_BROKER_HOST", "127.0.0.1"),
+                    BrokerPortNo=env.get("MQTTSN_BROKER_PORT", "1883"),
+                    BrokerSecurePortNo=env.get("MQTTSN_BROKER_SECURE_PORT", "8883"),
+                    GatewayPortNo=a.port, ClientsList=template / "clients.conf")
+    with socket.create_connection((settings["BrokerName"], int(settings["BrokerPortNo"])), timeout=3):
+        pass
+    if a.pki:
+        settings.update(DtlsCertsKey=a.cert, DtlsPrivKey=a.key)
+    config = (template / "gateway.conf").read_text()
+    for key, value in settings.items():
+        config = re.sub(f"^{key}=.*", lambda m: f"{key}={value}", config, flags=re.M)
+    (work / "gateway.conf").write_text(config)
+    return [binary, "-f", work / "gateway.conf"]
+
+
+def listening(port):
+    return bool(sp.check_output(["ss", "-Hlun", "sport", "=", str(port)]).strip())
+
+
+def stop(proc, sig=signal.SIGTERM, timeout=5):
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, sig)
+        try:
+            proc.wait(timeout)
+        except sp.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise RuntimeError("Child did not shut down cleanly")
+
+
+def serve(a, work):
+    env.pop("COAP_WOLFSSL_GROUPS", None)  # Only clients constrain the group.
+    cmd = server_command(a, work)
+    binary = Path(cmd[0])
+    if listening(a.port):
+        raise RuntimeError(f"UDP port {a.port} already in use")
+    perf = env["PERF_CMD_RPI" if a.rasp else "PERF_CMD"]
+    if a.rasp and perf == "perf_5.10" and not shutil.which(perf):
+        perf = "perf"
+    prefix = shlex.split(env.get("BENCH_SUDO_CMD", ""))
+    cycles = work / "cycles.txt"
+    if shutil.which(perf) and sp.run(prefix + [perf, "stat", "-e", "cycles", "true"],
+                                    stdin=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+        cmd = prefix + [perf, "stat", "-x", ";", "-o", cycles, "-e", "cycles", "--"] + cmd
+    elif a.require_perf:
+        raise RuntimeError(f"CPU counters unavailable via {perf}")
+    else:
+        print(f"CPU counters unavailable via {perf}", file=sys.stderr)
+    proc = sp.Popen(cmd, cwd=work, stdin=sp.DEVNULL, stdout=sys.stderr, start_new_session=True)
+    try:
+        until = time.monotonic() + float(env["TIMING_SERVER_START_REMOTE" if a.rasp else "TIMING_SERVER_START_LOCAL"])
+        while not listening(a.port):
+            if proc.poll() is not None or time.monotonic() >= until:
+                raise RuntimeError("Server failed to bind")
+            time.sleep(.05)
+        if not a.managed:
+            proc.wait()
+            return
+        print("READY", flush=True)
+        while not select.select([sys.stdin], [], [], .5)[0]:
+            if proc.poll() is not None:
+                raise RuntimeError("Server exited during the run")
+        if proc.poll() is not None or not sys.stdin.readline():
+            raise RuntimeError("Controller disconnected")
+    finally:
+        stop(proc, signal.SIGINT, timeout=10)
+    value = None
+    if cycles.exists():
+        for line in cycles.read_text().splitlines():
+            if ";cycles" in line and line.split(";")[0].isdigit():
+                value = int(line.split(";")[0])
+    if not value and a.require_perf:
+        raise RuntimeError("Missing performance counter")
+    print(json.dumps({"cycles": value, "machine": os.uname().machine,
+                      "binary": binary.name, "binary_sha256": digest(binary),
+                      "wolfssl_sha256": digest(ROOT / ".deps/local/lib/libwolfssl.so"),
+                      "adapter_sha256": digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None}))
+
+
+@contextlib.contextmanager
+def server(a, work):
+    args = [f"./benchmark/{a.protocol}_benchmark_server.sh", "-sec-mode", a.sec_mode,
+            "-cert-config", a.cert_config, "-client-auth", a.client_auth, "-backend", a.backend, "--managed"]
+    if a.require_perf:
+        args.append("--require-perf")
+    if a.rasp:
+        args.extend(["--listen-host", a.host, "--listen-port", str(a.port)])
+        path = env["RASPBERRY_PI_PATH"]
+        remote = '"$HOME"/' + shlex.quote(path[2:]) if path.startswith("~/") else shlex.quote(path)
+        args = ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=8",
+                env["RASPBERRY_PI_USER"] + "@" + a.host,
+                f"cd {remote} && exec " + shlex.join(args + ["-rasp"])]
+    with (work / "server.log").open("w") as log:
+        proc = sp.Popen(args, cwd=ROOT, stdin=sp.PIPE, stdout=sp.PIPE, stderr=log,
+                        text=True, start_new_session=True)
+        result = {}
+        try:
+            if not select.select([proc.stdout], [], [], 25)[0] or proc.stdout.readline().strip() != "READY":
+                raise RuntimeError(f"Server startup failed. See {log.name}")
+            yield result
+            output, _ = proc.communicate("STOP\n", timeout=16)
+            if proc.returncode:
+                raise RuntimeError(f"Server failed. See {log.name}")
+            result.update(json.loads(output))
+        finally:
+            if proc.poll() is None:
+                proc.stdin.close()
+                with contextlib.suppress(sp.TimeoutExpired):
+                    proc.wait(12)
+                stop(proc)
+
+
+@contextlib.contextmanager
+def capture(a, work):
+    interface = env["BRIDGE_INTERFACE" if a.rasp else "LOCAL_CAPTURE_INTERFACE"]
+    path = work / "traffic.pcapng"
+    cmd = ["dumpcap", "-i", interface, "-f", f"udp port {a.port} and host {a.host}", "-w", path]
+    with (work / "capture.log").open("w") as log:
+        proc = sp.Popen(cmd, stderr=log, start_new_session=True)
+        try:
+            until = time.monotonic() + 10
+            while "File:" not in Path(log.name).read_text():
+                if proc.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError(f"Capture failed. Check dumpcap permissions and {log.name}")
+                time.sleep(.03)
+            yield path
+            # Allow the kernel capture ring to deliver the final packets.
+            time.sleep(float(env["TIMING_TSHARK_FLUSH_REMOTE" if a.rasp else "TIMING_TSHARK_FLUSH_LOCAL"]))
+            if proc.poll() is not None:
+                raise RuntimeError("Capture stopped early")
+        finally:
+            stop(proc, signal.SIGINT, timeout=10)
+        dropped = re.search(r"Packets received/dropped .*?: \d+/(\d+)", Path(log.name).read_text())
+        if proc.returncode or (dropped and int(dropped[1])):
+            raise RuntimeError(f"Capture failed or dropped packets. See {log.name}")
+
+
+@contextlib.contextmanager
+def energy(work, backend):
+    if not backend:
+        yield
+        return
+    ready = work / "ready"
+    ready.touch()
+    with (work / "energy.log").open("w") as log:
+        proc = sp.Popen([sys.executable, HERE / "energy_monitor.py", "--backend", backend,
+                         "--start-pipe", ready, "--output", work / "energy"],
+                        stdout=log, stderr=log, start_new_session=True)
+        try:
+            until = time.monotonic() + 45
+            while ready.read_text().strip() != "READY":
+                if proc.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError(f"Energy startup failed. See {log.name}")
+                time.sleep(.025)
+            yield
+            if proc.poll() is not None:
+                raise RuntimeError("Energy monitor stopped early")
+            proc.send_signal(signal.SIGUSR1)
+            if proc.wait(timeout=20) or not (work / "energy.csv").is_file():
+                raise RuntimeError(f"Energy measurement failed. See {log.name}")
+        finally:
+            stop(proc)
+
+
+def client_command(a):
+    if not a.coap:
+        cmd = [ROOT / "pq-mqtt-sn-clients/build/bin" / ("sn-" + a.role),
+               "-h", a.host, "-p", str(a.port)]
+        return cmd + (["-t", "-A", a.ca] if a.pki else [])
+    cmd = [ROOT / "libcoap/build/bin/coap-client", "-V", "6", "-w"]
+    if a.pki:
+        cmd += ["-C", a.ca]
+        if a.client_auth == "yes":
+            cmd += ["-c", a.cert, "-j", a.key]
+    elif a.sec_mode == "psk":
+        cmd += ["-u", "uc3m", "-k", a.psk]
+    return cmd
+
+
+def clients(a, work):
+    cmd = client_command(a)
+    updates = []
+    timeout = env.get("MQTTSN_CLIENT_TIMEOUT", "120s")
+    if a.coap:
+        timeout = str(120 + (a.s or 0) + int(a.r.partition("?")[2] or 0))
+        host = f"[{a.host}]" if ":" in a.host else a.host
+        scheme = "coap" if a.sec_mode == "nosec" else "coaps"
+        url = f"{scheme}://{host}:{a.port}/{a.r}"
+        if a.s and a.r == "example_data":
+            count = random.randint(max(1, a.s // 30), max(1, a.s // 10))
+            for i in range(1, count + 1):
+                updates.append((i + random.uniform(-.25, .25)) * a.s / (count + 1))
+            put = cmd + ["-m", "put"]
+        if a.confirm == "non":
+            cmd.append("-N")
+        cmd += ["-m", "get"] + (["-s", str(a.s)] if a.s else []) + [url]
+    cmd = ["timeout", "-k", "5s", timeout] + cmd
+    # Distinct client IDs prevent concurrent MQTT-SN sessions ejecting each other.
+    def command(index):
+        return cmd if a.coap else cmd + ["-i", f"bench-{os.getpid()}-{index}"]
+
+    jobs = []
+    excluded = set()
+    with (work / "client.log").open("w") as log:
+        def launch(args):
+            proc = sp.Popen(args, stdout=log, stderr=log, start_new_session=True)
+            jobs.append(proc)
+            return proc
+
+        try:
+            start = time.monotonic()
+            if a.parallelization == "parallel":
+                # GNU parallel normally appends {} to commands without a placeholder.
+                if a.coap:
+                    template = ["env", "BENCH_CLIENT={}"] + cmd
+                else:
+                    template = command("{}")
+                launch(["parallel", "--will-cite", "-q", "-j", str(a.n)] + template
+                       + [":::"] + list(map(str, range(a.n))))
+            else:
+                for i in range(a.n):
+                    proc = launch(command(i))
+                    if not a.parallelization:
+                        if proc.wait():
+                            raise RuntimeError(f"Client {i} failed. See {log.name}")
+                        if i + 1 < a.n:
+                            time.sleep(float(env["TIMING_CLIENT_POLL"]))
+            for delay in updates:
+                time.sleep(max(0, start + delay - time.monotonic()))
+                # Auxiliary PUTs have their own timing and source port.
+                family = socket.AF_INET6 if ":" in a.host else socket.AF_INET
+                with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                    sock.bind(("", 0))
+                    port = sock.getsockname()[1]
+                excluded.add(port)
+                payload = f"Sensor reading: Temperature {random.uniform(20,30):.1f}°C, Time {int(time.time())}"
+                with (work / "put.log").open("a") as put_log:
+                    if sp.run(put + ["-p", str(port), "-e", payload, url], timeout=30,
+                              stdout=put_log, stderr=put_log, env=dict(env, BENCH_DATA_DIR=str(work / "put"))).returncode:
+                        raise RuntimeError("Observer update failed")
+            for job in jobs:
+                if job.wait():
+                    raise RuntimeError(f"Client exited with {job.returncode}. See {log.name}")
+        finally:
+            for job in jobs:
+                stop(job)
+    return excluded
+
+
+def network(path, port, excluded):
+    # Use integer frame lengths. The human-readable conv,udp table rounds kB
+    # and its first direction depends on who sent the first packet.
+    fields = sp.check_output(["tshark", "-n", "-r", path, "-T", "fields",
+                              "-e", "udp.srcport", "-e", "udp.dstport", "-e", "frame.len",
+                              "-E", "occurrence=f"], text=True)
+    flows = {}
+    for line in fields.splitlines():
+        src, dst, size = map(int, line.split("\t"))
+        if port not in (src, dst):
+            raise ValueError(f"Unexpected packet {line}")
+        client = src if dst == port else dst
+        if client in excluded:
+            continue
+        row = flows.setdefault(client, [0, 0, 0, 0])
+        offset = 0 if dst == port else 2
+        row[offset] += 1
+        row[offset + 1] += size
+    if not flows or any(not row[0] or not row[2] for row in flows.values()):
+        raise RuntimeError("Missing or one-way traffic")
+    return flows
+
+
+def result_name(a, group):
+    stem = "udp" + ("_rasp" if a.rasp else "")
+    stem += "_conv_stats" if a.coap else "_mqttsn_stats"
+    if a.pki:
+        stem += f"_{group}_{a.cert_config}"
+    stem += f"_n{a.n}"
+    if a.s:
+        stem += f"_s{a.s}"
+    if a.parallelization:
+        stem += "_" + a.parallelization
+    stem += "_" + a.sec_mode
+    if a.pki and a.client_auth == "yes":
+        stem += "_client-auth"
+    if a.coap:
+        scenario = ("A" if a.confirm == "con" else "C") if a.r == "time" else "B"
+        if a.r == "example_data":
+            stem += "_example_data"
+        return stem + "_scenario" + scenario
+    return stem + "_" + a.role
+
+
+def verify(a, work, group):
+    client = (work / "client.log").read_text(errors="replace")
+    matches = re.findall(r"Negotiated (\S+) group (\S+)", client)
+    expected = re.sub(r"^P-(\d+)$", r"SECP\1R1", group)
+    if a.sec_mode == "nosec":
+        return None
+    if len(matches) != a.n or len(set(matches)) != 1 or matches[0][0] != "DTLSv1.3":
+        raise RuntimeError(f"Expected {a.n} consistent DTLS 1.3 negotiations, got {matches}")
+    if a.pki and matches[0][1] != expected:
+        raise RuntimeError(f"Requested {group}, negotiated {matches[0][1]}")
+    if a.backend == "liboqs":
+        server_log = (work / "server.log").read_text(errors="replace")
+        for log, operation in [(client, "keygen"), (client, "decaps"), (server_log, "encaps")]:
+            if log.count(f"liboqs {operation} ") < a.n:
+                raise RuntimeError(f"Missing liboqs {operation} evidence")
+    return matches[0][1]
+
+
+def run(a):
+    if a.s and not a.parallelization:
+        a.parallelization = "background"
+    group = env.get("BENCH_GROUP")
+    if group is None and (ROOT / "algorithm.txt").exists():
+        group = (ROOT / "algorithm.txt").read_text().partition("\n")[0].strip()
+    group = group if a.pki and group and group != "N/A" else ("ML_KEM_768" if a.pki else "")
+    if (group and not re.fullmatch(r"[a-zA-Z0-9_-]+", group)) or (
+            a.backend == "liboqs" and "MLKEM" not in group.replace("_", "")):
+        raise ValueError("Invalid group for selected backend")
+    env["COAP_WOLFSSL_GROUPS"] = env["MQTT_WOLFSSL_GROUPS"] = group
+    dest = Path(env.get("BENCH_DATA_DIR", HERE / "data/current")).resolve()
+    name = result_name(a, group)
+    attempts = dest / "attempts" / name
+    attempts.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=attempts))
+    if a.s and a.r == "example_data":
+        (work / "put").mkdir()
+    env["BENCH_DATA_DIR"] = str(work)
+    monitor = None
+    if env.get("MEASURE_ENERGY") == "true":
+        monitor = "fnirsi" if a.rasp else env["ENERGY_MONITOR_TYPE"]
+        if monitor not in ("fnirsi", "codecarbon"):
+            raise ValueError("Choose fnirsi or codecarbon for -energy")
+    print(f"Attempt files in {work}", flush=True)
+    with server(a, work) as metadata, capture(a, work) as path, energy(work, monitor):
+        excluded = clients(a, work)
+    negotiated = verify(a, work, group)
+    flows = network(path, a.port, excluded)
+    if len(flows) != a.n:
+        raise RuntimeError(f"Expected {a.n} UDP conversations, got {len(flows)}")
+    if env.get("BENCH_KEEP_PCAP") != "true":
+        path.unlink()
+    stats = work / (name + ".txt")
+    with stats.open("w") as out:
+        for port, (tx, tb, rx, rb) in flows.items():
+            print(f"client:{port} <-> server:{a.port} {tx} {tb} bytes {rx} {rb} bytes {tx+rx} {tb+rb} bytes", file=out)
+    args = [sys.executable, HERE / "bench-data-manager.py", "process", "--time-file",
+            work / "time_output.txt", "--stats-file", stats, "--clients", str(a.n),
+            "--output-file", work / "result.csv"]
+    if metadata["cycles"]:
+        (work / "cycles.txt").write_text(str(metadata["cycles"]))
+        args += ["--cycles-file", work / "cycles.txt"]
+    else:
+        print("Warning: server cycles unavailable", file=sys.stderr)
+    if monitor:
+        args += ["--energy-file", work / "energy.csv"]
+    sp.run(args, check=True)
+    metadata.update(group=group, negotiated=negotiated, backend=a.backend, energy=monitor,
+                    client_sha256=digest(client_command(a)[0]),
+                    client_wolfssl_sha256=digest(ROOT / ".deps/local/lib/libwolfssl.so"),
+                    client_adapter_sha256=digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None,
+                    resource=a.r if a.coap else a.role, certificate=a.cert_config if a.pki else None,
+                    attempt=work.name, flows=[v + [v[0]+v[2], v[1]+v[3]] for v in flows.values()])
+    (dest / (name + ".json")).write_text(json.dumps(metadata, indent=2) + "\n")
+    if monitor:
+        (dest / "energy-data").mkdir(exist_ok=True)
+        for suffix in [".csv", "_raw.csv"]:
+            shutil.copyfile(work / ("energy" + suffix), dest / "energy-data" / ("energy" + name[3:] + suffix))
+    (work / "result.csv").replace(dest / (name + ".csv"))
+    print(f"Saved {name}.csv")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    args = options()
+    if args.side == "server":
+        with tempfile.TemporaryDirectory() as tmp:
+            serve(args, Path(tmp))
+    else:
+        run(args)

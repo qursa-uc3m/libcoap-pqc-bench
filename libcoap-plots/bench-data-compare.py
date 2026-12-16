@@ -1,4 +1,6 @@
 import os
+import sys
+from pathlib import Path
 import glob
 import pandas as pd
 import numpy as np
@@ -10,8 +12,12 @@ from adjustText import adjust_text
 from datetime import datetime
 
 # 1. CONFIGURATION
-ROOT_DIR = './libcoap-bench/data/aggregated'  # where session data folders live
-OUT_DIR = './libcoap-bench/data/plots/compare'  # where comparison plots are saved
+BENCHMARK = Path(__file__).resolve().parents[1] / "benchmark"
+sys.path.insert(0, str(BENCHMARK))
+from results import parse_name
+
+ROOT_DIR = str(BENCHMARK / "data/aggregated")
+OUT_DIR = str(BENCHMARK / "data/plots/compare")
 
 # These will be set from command-line arguments
 NETWORK_SESSION_MAP = {}
@@ -21,14 +27,16 @@ NETWORKS = []
 # All key establishment mechanisms: Pure PQC, Classical ECDH, and Hybrid
 default_algorithms = ",".join([
     # Pure PQ KEMs
-    "KYBER_LEVEL1", "KYBER_LEVEL3", "KYBER_LEVEL5",
+    "ML_KEM_512", "ML_KEM_768", "ML_KEM_1024", "X25519MLKEM768",
+        "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "P-256", "P-384", "P-521",
+        "KYBER_LEVEL1", "KYBER_LEVEL3", "KYBER_LEVEL5",
     # Classical ECDH
     "P256", "P384", "P521", "X25519",
     # Hybrid KEMs (ECDH + Kyber)
     "P256_KYBER_LEVEL1", "P384_KYBER_LEVEL3", "P521_KYBER_LEVEL5"
 ])
 default_cert_types = (
-    "RSA_2048,EC_P256,EC_ED25519,"
+    "ML_DSA_44,ML_DSA_65,ML_DSA_87,RSA_2048,EC_P256,EC_ED25519,"
     "DILITHIUM_LEVEL2,DILITHIUM_LEVEL3,DILITHIUM_LEVEL5,"
     "FALCON_LEVEL1,FALCON_LEVEL5"
 )
@@ -166,55 +174,13 @@ def format_labels(metric):
 
 # 2. FILENAME PARSING
 def parse_filename(fpath):
-    """
-    Parse filename to extract configuration details, now supporting filtered files.
-    Supports both old (udp_rasp_conv_stats_*) and new (udp_conv_stats_*) patterns.
-    
-    Args:
-        fpath (str): File path to parse
-        
-    Returns:
-        tuple: (algorithm, certificate, mode, scenario, is_filtered)
-    """
-    base = os.path.basename(fpath)
-    
-    # Check if this is a filtered file
-    is_filtered = '_filtered' in base
-    
-    # Remove the filtered suffix for parsing
-    if is_filtered:
-        base = base.replace('_filtered', '')
-    
-    # Handle nosec case - no algorithm or cert
-    # Support both udp_rasp_conv_stats_* and udp_conv_stats_* patterns
-    if 'nosec' in base:
-        nosec_re = re.compile(r"^udp(_rasp)?_conv_stats_n25(_parallel)?_nosec_scenario(?P<scen>[AC])\.csv$")
-        m = nosec_re.match(base)
-        if m:
-            return None, None, 'nosec', m.group('scen'), is_filtered
-    
-    # Handle psk case - algorithm but no cert
-    psk_re = re.compile(
-        r"^udp(_rasp)?_conv_stats_"
-        r"(?P<alg>[A-Z0-9_]+)"
-        r"_n25(_parallel)?_psk_scenario(?P<scen>[AC])\.csv$"
-    )
-    m = psk_re.match(base)
-    if m:
-        return m.group('alg'), None, 'psk', m.group('scen'), is_filtered
-    
-    # Handle pki case - both algorithm and cert
-    pki_re = re.compile(
-        r"^udp(_rasp)?_conv_stats_"
-        r"(?P<alg>[A-Z0-9_]+)"
-        r"_(?P<cert>RSA_2048|EC_P256|EC_ED25519|DILITHIUM_LEVEL[235]|FALCON_LEVEL[15])"
-        r"_n25(_parallel)?_pki_scenario(?P<scen>[AC])\.csv$"
-    )
-    m = pki_re.match(base)
-    if m:
-        return m.group('alg'), m.group('cert'), 'pki', m.group('scen'), is_filtered
-    
-    return None, None, None, None, is_filtered
+    filtered = "_filtered" in os.path.basename(fpath)
+    try:
+        config = parse_name(fpath)
+    except ValueError:
+        return None, None, None, None, filtered
+    return (config["group"] or None, config["cert"], config["mode"],
+            config["scenario"], filtered)
 
 
 # 3. DATA PARSING AND LOADING
@@ -294,6 +260,10 @@ def parse_benchmark_file(file_path):
     
     # Calculate actual sample size from iterations
     actual_sample_size = len(iterations)
+    # Aggregates contain six rows per run followed by one global separator.
+    if len(separator_indices) == 1 and last_sep_idx and last_sep_idx % 6 == 0:
+        if df.iloc[5:last_sep_idx:6].isna().all(axis=None):
+            actual_sample_size = last_sep_idx // 6
     
     return {
         'iterations': iterations,
@@ -327,6 +297,8 @@ def load_all(use_filtered=True):
         session_id = NETWORK_SESSION_MAP.get(net, f'bench-data-{net}')
         data_dir = os.path.join(ROOT_DIR, session_id)
         if not os.path.isdir(data_dir):
+            data_dir = os.path.join(ROOT_DIR, "coap", session_id)
+        if not os.path.isdir(data_dir):
             print(f"Warning: '{data_dir}' not found, skipping.")
             continue
             
@@ -349,6 +321,9 @@ def load_all(use_filtered=True):
             if config_key not in file_configs:
                 file_configs[config_key] = {'original': None, 'filtered': None}
             
+            variant = "filtered" if is_filtered else "original"
+            if file_configs[config_key][variant]:
+                raise ValueError(f"Mixed client counts, resources or authentication in {data_dir}")
             if is_filtered:
                 file_configs[config_key]['filtered'] = f
             else:
@@ -3075,6 +3050,7 @@ Examples:
                         help=f'Root directory containing session folders (default: {ROOT_DIR})')
     parser.add_argument('--output-dir', default=OUT_DIR,
                         help=f'Output directory for plots (default: {OUT_DIR})')
+    parser.add_argument('--summary-only', action='store_true', help="Write tables without historical plots")
     parser.add_argument('--no-filtered', action='store_true',
                         help='Use only original (non-filtered) data files')
     parser.add_argument('--use-latex', action='store_true',
@@ -3125,44 +3101,15 @@ Examples:
     
     print(f"Loaded {len(all_data)} data records")
     
-    # Generate summary for continuous metrics
-    if not os.path.exists('summary_cts.csv'):
-        print("\nCreating summary for continuous metrics...")
-        summary_cts = summarize(all_data, metrics=METRIC_CTS)
-        summary_cts.to_csv('summary_cts.csv')
-        print("Wrote summary_cts.csv with continuous metrics comparison.")
-    
-    # Generate summary for discrete metrics
-    if not os.path.exists('summary_dsc.csv'):
-        print("\nCreating summary for discrete metrics...")
-        summary_dsc = summarize(all_data, metrics=METRIC_DSC)
-        summary_dsc.to_csv('summary_dsc.csv')
-        print("Wrote summary_dsc.csv with discrete metrics comparison.")
-    
-    # Verification
-    print("\nVerification - KYBER_LEVEL1 + DILITHIUM_LEVEL2 (PKI, Scenario A, Fiducial):")
-    try:
-        # Verify continuous
-        if os.path.exists('summary_cts.csv'):
-            summary_cts = pd.read_csv('summary_cts.csv')
-            summary_cts = summary_cts.set_index(['alg', 'cert', 'mode', 'scenario'])
-            sample = summary_cts.loc[('KYBER_LEVEL1', 'DILITHIUM_LEVEL2', 'pki', 'A')]
-            cpu_mean = sample["('cpu_cycles', 'mean', 'fiducial')"]
-            print(f"CPU cycles mean (continuous): {cpu_mean:.0f}")
-    except Exception as e:
-        print(f"Could not find sample data: {e}")
-    
-    try:
-        # Verify discrete
-        if os.path.exists('summary_dsc.csv'):
-            summary_dsc = pd.read_csv('summary_dsc.csv')
-            summary_dsc = summary_dsc.set_index(['alg', 'cert', 'mode', 'scenario'])
-            sample = summary_dsc.loc[('KYBER_LEVEL1', 'DILITHIUM_LEVEL2', 'pki', 'A')]
-            frames_mode = sample["('total_frames', 'mode', 'fiducial')"]
-            print(f"Total frames mode (discrete): {frames_mode:.0f}")
-    except Exception as e:
-        print(f"Could not find sample data: {e}")
-    
+    if not all_data:
+        raise SystemExit("No comparable CoAP A/C results")
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for metrics, name in [(METRIC_CTS, "summary_cts.csv"), (METRIC_DSC, "summary_dsc.csv")]:
+        summary = summarize(all_data, metrics=metrics)
+        summary.to_csv(os.path.join(OUT_DIR, name))
+    if args.summary_only:
+        raise SystemExit(0)
+
     # Create plots
     print("\nGenerating plots...")
     

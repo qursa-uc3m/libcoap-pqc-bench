@@ -1,6 +1,21 @@
-# LibCoAP Plots - CoAP Benchmark Analysis Suite
+# CoAP and MQTT-SN reports
 
-A comprehensive Python toolkit for analyzing and visualizing CoAP (Constrained Application Protocol) benchmark data across different security configurations, algorithms, and network conditions.
+Use `-report` with the benchmark suite, or regenerate a session report from the repository root.
+
+```bash
+.bench-env/bin/python libcoap-plots/report.py benchmark/data/raw/coap/SESSION_ID
+.bench-env/bin/python libcoap-plots/report.py benchmark/data/raw/mqttsn/SESSION_ID
+```
+
+Replace `SESSION_ID` with the folder name. The report uses a headless Matplotlib backend. It writes `plots/<protocol>/<session>` and `aggregated/<protocol>/<session>` beside the raw data tree. Use `--output PATH` to change the report destination.
+
+- Start with `README.md` for the session settings, retry count, observed differences and plots. Profiles rank median client duration within each scenario and show the 95th percentile, traffic, energy and cycles where available.
+- With at least two groups and two certificate types, paired heatmaps show median time and mean traffic. Read across a row to compare certificates while holding the group fixed.
+- `summary.csv` includes directional traffic, mean and median workflow time, p95 with at least 20 clients across runs, and a 95% Student t interval on iteration means with at least three runs. Interpret that interval only when repetitions are independent.
+- Differences are absolute changes within the same scenario and resource. `vs_nosec` uses plain UDP. `vs_EC_P256` holds the group fixed and `vs_X25519` holds the certificate fixed. A missing comparison or measurement stays blank.
+- Frame lengths include captured headers and retransmissions. Energy is in mWh per batch and cycles cover one server or gateway process lifetime. Neither is a per-client measurement. Keep CodeCarbon estimates separate from metered Pi runs.
+
+The following reference describes the older plotting and comparison tools for historical datasets. Use `report.py` for new sessions.
 
 ## 📋 Table of Contents
 

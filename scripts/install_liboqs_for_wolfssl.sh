@@ -1,34 +1,18 @@
 #!/bin/bash
+# Shared liboqs subset for the certificate provider and optional DTLS callback.
+set -e
+source "$(dirname "$0")/dependencies.sh"
+dir="$REPO_ROOT/liboqs"
+checkout_dependency "$dir" open-quantum-safe/liboqs 0.17.0
+cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DOQS_BUILD_ONLY_LIB=ON -DOQS_USE_OPENSSL=OFF \
+    -DOQS_MINIMAL_BUILD='SIG_falcon_512;SIG_falcon_1024;SIG_ml_dsa_44;SIG_ml_dsa_65;SIG_ml_dsa_87;KEM_ml_kem_512;KEM_ml_kem_768;KEM_ml_kem_1024'
+cmake --build "$dir/build" -j "$JOBS"
+cmake --install "$dir/build"
 
-# SEE: https://github.com/wolfSSL/wolfssl/blob/master/INSTALL
-
-#liboqs_version="0.12.0"
-liboqs_version="0.8.0"
-
-# Dir for the current script
-current_dir=$(pwd)
-echo "Current dir: $current_dir"
-liboqs_target_dir="/opt/liboqs"
-
-# Prompt user for removal of existing installation
-read -p "Do you want to remove existing installation? (y/n): " remove_existing
-if [ "$remove_existing" == "y" ]; then
-    echo "Removing existing installation..."
-    sudo rm -rf /usr/local/include/oqs
-    sudo rm -f /usr/local/lib/liboqs.a
-    sudo rm -rf ${liboqs_target_dir}
+if [[ -f "$PREFIX/include/wolfssl/options.h" ]]; then
+    "${CC:-cc}" -O2 -Wall -Wextra -fPIC -shared -I"$PREFIX/include" \
+        "$REPO_ROOT/benchmark/oqs/kem.c" "$PREFIX/lib/liboqs.a" \
+        -L"$PREFIX/lib" -Wl,-rpath,"$PREFIX/lib" -Wl,-z,defs -lwolfssl -lm \
+        -o "$PREFIX/lib/bench_oqs.so"
 fi
-
-echo "Cloning liboqs..."
-sudo mkdir -p ${liboqs_target_dir}
-cd ${liboqs_target_dir}
-sudo git clone --single-branch https://github.com/open-quantum-safe/liboqs.git
-cd liboqs/
-sudo git checkout ${liboqs_version}
-
-echo "Building liboqs..."
-sudo mkdir build
-cd build
-sudo cmake -DOQS_USE_OPENSSL=0 ..
-sudo make all -j$(nproc)
-sudo make install

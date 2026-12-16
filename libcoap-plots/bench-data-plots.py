@@ -2105,13 +2105,15 @@ def parse_args():
     # Pure PQC, Classical ECDH, and Hybrid variants
     default_algorithms = ",".join([
         # Pure PQ KEMs
+        "ML_KEM_512", "ML_KEM_768", "ML_KEM_1024", "X25519MLKEM768",
+        "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "P-256", "P-384", "P-521",
         "KYBER_LEVEL1", "KYBER_LEVEL3", "KYBER_LEVEL5",
         # Classical ECDH
         "P256", "P384", "P521", "X25519",
         # Hybrid KEMs (ECDH + Kyber)
         "P256_KYBER_LEVEL1", "P384_KYBER_LEVEL3", "P521_KYBER_LEVEL5"
     ])
-    default_cert_types = "RSA_2048,EC_P256,EC_ED25519,DILITHIUM_LEVEL2,DILITHIUM_LEVEL3,DILITHIUM_LEVEL5,FALCON_LEVEL1,FALCON_LEVEL5"
+    default_cert_types = "ML_DSA_44,ML_DSA_65,ML_DSA_87,RSA_2048,EC_P256,EC_ED25519,DILITHIUM_LEVEL2,DILITHIUM_LEVEL3,DILITHIUM_LEVEL5,FALCON_LEVEL1,FALCON_LEVEL5"
     
     # Required arguments - now with defaults
     parser.add_argument('metric', help='Metric to be plotted (e.g., "duration", "duration ms", "Energy (Wh)", "Energy (mWh)")')

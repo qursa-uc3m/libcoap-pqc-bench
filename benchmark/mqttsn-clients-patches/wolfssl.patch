@@ -1,0 +1,85 @@
+diff --git a/src/common/mqttexample.c b/src/common/mqttexample.c
+index a82e960..b813d24 100644
+--- a/src/common/mqttexample.c
++++ b/src/common/mqttexample.c
+@@ -28,6 +28,7 @@
+ #include "mqttexample.h"
+ #include "mqttnet.h"
+ #include "mqttport.h"
++#include <bench_oqs.h>
+ #include <stdlib.h>  /* for getenv() */
+
+ /* MQTT_WOLFSSL_GROUPS is now set via environment variable at runtime.
+@@ -37,7 +38,7 @@
+  */
+ #define FORCE_HELLO_RETRY_REQUEST 1
+ #ifndef MQTT_SN_DTLS_MTU
+-    #define MQTT_SN_DTLS_MTU 2000  /* Same as COAP_DEFAULT_MTU */
++    #define MQTT_SN_DTLS_MTU 1152  /* Match the Paho DTLS gateway MTU. */
+ #endif
+
+ /* locals */
+@@ -782,9 +783,11 @@ int mqtt_dtls_cb(MqttClient* client) {
+         return WOLFSSL_FAILURE;
+     }
+
+-    /* Set up certificate verification */
+-    wolfSSL_CTX_set_verify(client->tls.ctx, WOLFSSL_VERIFY_PEER,
+-            mqtt_tls_verify_cb);
++    if (!bench_kem_init(client->tls.ctx))
++        return WOLFSSL_FAILURE;
++
++    /* wolfMQTT checks the peer name and releases ctx/ssl on callback failure. */
++    wolfSSL_CTX_set_verify(client->tls.ctx, WOLFSSL_VERIFY_PEER, NULL);
+
+     /* Set the groups - runtime selection via environment variable */
+     {
+@@ -793,6 +796,7 @@ int mqtt_dtls_cb(MqttClient* client) {
+             rc = wolfSSL_CTX_set1_groups_list(client->tls.ctx, groups_env);
+             if (rc != WOLFSSL_SUCCESS) {
+                 PRINTF("Failed to set groups list: %s\n", groups_env);
++                return WOLFSSL_FAILURE;
+             } else {
+                 PRINTF("Using DTLS groups: %s\n", groups_env);
+             }
+@@ -810,7 +814,6 @@ int mqtt_dtls_cb(MqttClient* client) {
+         if (rc != WOLFSSL_SUCCESS) {
+             PRINTF("Error loading CA %s: %d (%s)", sock->mqttCtx->ca_file,
+                 rc, wolfSSL_ERR_reason_error_string(rc));
+-            wolfSSL_CTX_free(client->tls.ctx);
+             return rc;
+         }
+     }
+@@ -822,7 +825,6 @@ int mqtt_dtls_cb(MqttClient* client) {
+             PRINTF("Error loading certificate %s: %d (%s)",
+                 sock->mqttCtx->mtls_certfile,
+                 rc, wolfSSL_ERR_reason_error_string(rc));
+-            wolfSSL_CTX_free(client->tls.ctx);
+             return rc;
+         }
+
+@@ -832,7 +834,6 @@ int mqtt_dtls_cb(MqttClient* client) {
+             PRINTF("Error loading key %s: %d (%s)",
+                 sock->mqttCtx->mtls_keyfile,
+                 rc, wolfSSL_ERR_reason_error_string(rc));
+-            wolfSSL_CTX_free(client->tls.ctx);
+             return rc;
+         }
+     }
+@@ -843,7 +844,6 @@ int mqtt_dtls_cb(MqttClient* client) {
+     client->tls.ssl = wolfSSL_new(client->tls.ctx);
+     if (client->tls.ssl == NULL) {
+         PRINTF("Failed to create DTLS object");
+-        wolfSSL_CTX_free(client->tls.ctx);
+         return WOLFSSL_FAILURE;
+     }
+
+@@ -859,8 +859,6 @@ int mqtt_dtls_cb(MqttClient* client) {
+             else {
+                 PRINTF("Failed to set NoKeyShares: Unknown error %d", rc);
+             }
+-            wolfSSL_free(client->tls.ssl);
+-            wolfSSL_CTX_free(client->tls.ctx);
+             return rc;
+         }
+         PRINTF("Successfully set NoKeyShares");

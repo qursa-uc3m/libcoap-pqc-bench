@@ -1,278 +1,151 @@
-# Benchmarking Post-Quantum Cryptography in IoT Protocols
+# Benchmarking post-quantum cryptography in IoT protocols
 
-This repository provides a tool for benchmarking Post-Quantum Cryptography (PQC) algorithms within IoT protocols. It supports **CoAP** and **MQTT-SN** protocols, integrating **liboqs** (for PQC algorithms), **wolfSSL** (for TLS/DTLS support), **libcoap** (for CoAP), and **paho-mqtt-sn-gateway** + **wolfMQTT** (for MQTT-SN).
+Measure the time, traffic, server CPU cycles and energy required for CoAP and MQTT-SN client workflows. Run locally for development or put the server or gateway on a Raspberry Pi. The controller runs the clients, packet capture, energy monitor and analysis.
 
-The goal is to evaluate the impact of PQC on constrained IoT environments, measuring metrics like handshake duration, energy consumption, and data overhead.
+| Protocol | Implementation | Security | Scenarios |
+|---|---|---|---|
+| CoAP | libcoap + wolfSSL | DTLS 1.3 PKI or PSK, plain UDP | A confirmable GET, B delayed response or Observe, C non-confirmable GET |
+| MQTT-SN | wolfMQTT clients + Paho gateway + MQTT broker | DTLS 1.3 PKI, plain UDP | Publisher and subscriber sessions |
 
-## Supported Protocols
+Both protocols share a local wolfSSL installation. PKI defaults to **ML-KEM-768 and ML-DSA-65**. Use `-backend liboqs` to change the ML-KEM implementation on both endpoints. Legacy Kyber is available for comparison with older experiments.
 
-| Protocol | Transport | Implementation | Security Modes |
-|----------|-----------|----------------|----------------|
-| **CoAP** | DTLS 1.3 | libcoap + wolfSSL | PKI, PSK, nosec |
-| **MQTT-SN** | DTLS 1.3 | paho-gateway + wolfMQTT | PKI, nosec |
+## Quick start on Linux
 
-## Benchmark Architecture
-
-The tool runs in two main configurations. **Local Mode** runs the Client and Server on the same machine, which is useful for development. **Remote Mode** runs the Client on a PC and the Server on a constrained device (e.g., Raspberry Pi), optionally with a Network Emulation VM in between to simulate real-world conditions.
-
-- The **`benchmark/run_benchmarks.sh`** script is the main orchestrator. It manages the entire benchmark session, iterating through protocols, algorithms, security modes, and repetition counts.
-
-- For **CoAP**: `benchmark/coap_benchmark.sh` and `benchmark/coap_benchmark_server.sh` wrap client/server execution.
-
-- For **MQTT-SN**: `benchmark/mqttsn_benchmark.sh` and `benchmark/mqttsn_benchmark_server.sh` wrap client/gateway execution.
-
-## Quick Start (Local Mode)
-
-Follow these steps to get a benchmark running on your local machine.
-
-### 1. Install System Dependencies
+Run these commands from the repository root. The controller needs Python 3.10+ and permission to capture on the selected interface with `dumpcap`. Use the distribution's Wireshark setup for non-root capture and check `dumpcap -D` before running. GNU parallel is only needed for `-parallelization parallel` and the pipeline test.
 
 ```bash
-sudo apt install tshark parallel linux-tools-$(uname -r)
-```
-
-### 2. Setup Python Environment
-
-```bash
+sudo apt install build-essential git autoconf automake autoconf-archive libtool cmake pkg-config libcunit1-dev libssl-dev perl
+sudo apt install python3-venv tshark iproute2 parallel rsync openssh-client mosquitto
 python3 -m venv .bench-env
-source .bench-env/bin/activate
-pip install -r ./benchmark/requirements.txt
+.bench-env/bin/python -m pip install -r benchmark/requirements.txt
 ```
 
-### 3. Install Libraries (CoAP or MQTT-SN)
+### Build the local dependencies
 
-First, install the PQC dependencies.
-
-```bash
-./scripts/install_liboqs_for_wolfssl.sh
-```
-
-Then build wolfSSL.
+Run the common build once, then the commands for the protocols you need. The certificate installer also builds the optional liboqs adapter when wolfSSL is installed. Set `JOBS=2` on memory-constrained machines. If a local dependency has conflicting changes, preserve that checkout before rebuilding.
 
 ```bash
-./scripts/install_wolfssl.sh [--fork | --release [version]]
-```
+./scripts/install_wolfssl.sh
+./certs/oqs_prov_install/install_openssl3_and_oqs_provider.sh
 
-Options:
+# CoAP
+./scripts/install_libcoap.sh wolfssl --custom-server
 
-- `--fork`: Clone from dasobral/wolfssl-liboqs.git (default). This version fixes issues with DILITHIUM and FALCON certificates across different security levels.
-- `--release [ver]`: Clone from wolfSSL/wolfssl.git with specified version (default: v5.7.6-stable)
-
-#### For CoAP Protocol
-
-Install libcoap dependencies and build the library.
-
-```bash
-sudo apt-get install -y autoconf automake libtool make gcc
-sudo apt-get install autoconf-archive libwolfssl-dev libcunit1-dev pkg-config
-./scripts/install_libcoap.sh [wolfssl] [--install-dir=PATH]
-```
-
-Options:
-
-- `wolfssl`: Configure libcoap with WolfSSL as the underlying crypto library (otherwise uses OpenSSL)
-- `--install-dir=PATH`: Specify a custom installation directory
-
-#### For MQTT-SN Protocol
-
-Install wolfMQTT, Mosquitto broker, paho-mqttsn-gateway, and MQTT-SN clients:
-
-```bash
+# MQTT-SN
 ./scripts/install_wolfmqtt.sh
-./scripts/install_mosquitto.sh
-./scripts/install_paho_mqttsn_gateway.sh
+./scripts/install_paho_mqttsn_gateway.sh both
 ./scripts/install_mqttsn_clients.sh
 ```
 
-### 4. Prepare Security Material
+The CoAP installer puts the binaries in `libcoap/build/bin`. The optional `--custom-server` sets the initial example resource size to 500 bytes. The gateway installer builds separate UDP and DTLS binaries. MQTT-SN needs a running broker on the gateway host, by default `127.0.0.1:1883`.
 
-#### For PSK Mode (CoAP only)
+### Prepare security material
 
-Generate a Pre-Shared Key for the simplest security mode.
-
-```bash
-./pskeys/psk_manager.sh generate 256
-./pskeys/psk_manager.sh activate $(ls pskeys/psk_256_*.key | head -1 | xargs basename)
-```
-
-#### For PKI Mode (CoAP and MQTT-SN)
-
-Generate certificates (required for MQTT-SN PKI mode):
+For PKI, generate the [eight test certificate chains](certs/README.md) once. **Generation replaces keys and certificates at the configured paths.** Back up any material you want to keep. For a Raspberry Pi, configure its address first and use the deployment step below.
 
 ```bash
-cd certs
-./generate_certs.sh all
-cd ..
-```
-
-### 5. Run a Benchmark
-
-#### CoAP Benchmark
-
-Run a simple CoAP test with 5 clients using PSK security and recommended PQC scenarios.
-
-```bash
-./benchmark/run_benchmarks.sh -protocol coap -n 5 -security psk -scenarios A,C -y
-```
-
-#### MQTT-SN Benchmark
-
-Run a simple MQTT-SN test with 5 clients using PKI security.
-
-```bash
-./benchmark/run_benchmarks.sh -protocol mqttsn -n 5 -security pki -scenarios pub -y
-```
-
-**Note**: Each protocol has different scenarios:
-- **CoAP**: `A,B,C` (A=time+con, B=async, C=time+non)
-- **MQTT-SN**: `pub,sub` (pub=publisher, sub=subscriber)
-
-The `-scenarios A,C` flag for CoAP runs only Scenarios A and C, which focus on cryptographic performance. For MQTT-SN, use `-scenarios pub` or `-scenarios pub,sub`.
-
-**→ For detailed benchmark instructions, see [benchmark/README.md](./benchmark/README.md)**
-
----
-
-## Security Modes & Setup
-
-The framework supports three security modes. Note that MQTT-SN only supports PKI and NoSec modes.
-
-| Security Mode | CoAP | MQTT-SN | Description |
-|---------------|------|---------|-------------|
-| **PSK** | ✅ | ❌ | Pre-Shared Keys - simplest secure mode |
-| **PKI** | ✅ | ✅ | X.509 certificates - PQC algorithms |
-| **NoSec** | ✅ | ✅ | No encryption - baseline |
-
-### 1. Pre-Shared Keys (PSK) - CoAP Only
-
-This is the simplest secure mode, ideal for constrained devices. Use the `pskeys/` tools to generate and manage keys.
-
-Command: `./pskeys/psk_manager.sh generate <bits>`
-
-See [pskeys/README.md](./pskeys/README.md) for details.
-
-### 2. Public Key Infrastructure (PKI)
-
-This mode uses X.509 certificates and is where PQC algorithms (Dilithium, Falcon) are most critical. You must generate PQC certificates before running PKI benchmarks.
-
-Setup:
-
-```bash
-# Generate all certificate chains (RSA, EC, Dilithium, Falcon)
 ./certs/generate_certs.sh
+./certs/test_certs.sh --test-all
 ```
 
-Use `./certs/config_certs.sh` to switch between active certificate types (e.g., `DILITHIUM_LEVEL3`). See [certs/README.md](./certs/README.md) for configuration details.
+For the optional CoAP PSK control, run `./pskeys/psk_manager.sh generate 256` and use the activation command it prints. Both endpoints must have the same active test key. See the [PSK guide](pskeys/README.md). NoSec uses plain UDP.
 
-### 3. No Security (NoSec)
+### Verify the installation
 
-Baseline CoAP/MQTT-SN over UDP without encryption. No setup is required.
-
-## Supported Algorithms
-
-You can benchmark the following algorithms (controlled via `-groups` and `-signatures` flags in `run_benchmarks.sh`):
-
-**Key Exchange (KEM) - via `-groups` flag:**
-
-- Post-Quantum: `KYBER_LEVEL1`, `KYBER_LEVEL3`, `KYBER_LEVEL5`
-- Hybrid PQ: `P256_KYBER_LEVEL1`, `P384_KYBER_LEVEL3`, `P521_KYBER_LEVEL5`
-- Traditional: `P256`, `P384`, `P521`, `X25519`
-
-**Signatures (PKI Certificates) - via `-signatures` flag:**
-
-- Classical: `RSA_2048`, `EC_P256`, `EC_ED25519`
-- Post-Quantum: `DILITHIUM_LEVEL2`, `DILITHIUM_LEVEL3`, `DILITHIUM_LEVEL5`, `FALCON_LEVEL1`, `FALCON_LEVEL5`
-
-**Defaults:**
-
-- KEM group: `KYBER_LEVEL3`
-- Signature: `DILITHIUM_LEVEL3`
-- Use `all` to test all available algorithms in each category
-
-## Advanced Features
-
-### Energy Monitoring
-
-The framework can measure energy consumption of the handshake and data transfer. It supports FNIRSI USB meters (FNB48/58) for physical measurement and CodeCarbon (Intel RAPL) for local estimation.
-
-See [benchmark/energy/README.md](./benchmark/energy/README.md) for setup instructions.
-
-### Network Emulation
-
-You can simulate real-world networks (Smart Home, Factory, etc.) using a VM bridge with QEMU/KVM and NetEm.
-
-See [network_emulation/README.md](./network_emulation/README.md) for details.
-
-## System Setup Details
-
-### RAPL Permissions (Energy Monitoring)
-
-CodeCarbon uses Intel RAPL to measure CPU energy. By default, this is root-only. Grant permissions to run benchmarks as a standard user:
+With both stacks and certificates installed, run the checks separately. The live checks start a private Mosquitto instance on TCP port 31883.
 
 ```bash
-# Temporary (resets on reboot)
-sudo chmod -R a+r /sys/devices/virtual/powercap/
-
-# Permanent fix (udev rule)
-sudo bash -c 'cat > /etc/udev/rules.d/99-rapl.rules << EOF
-SUBSYSTEM=="powercap", ACTION=="add", RUN+="/bin/chmod -R a+r /sys/devices/virtual/powercap/"
-EOF'
-sudo udevadm control --reload-rules
+.bench-env/bin/python -m unittest discover benchmark/tests
+./scripts/test_local_dependencies.sh
+BENCH_KEM_BACKEND=liboqs ./scripts/test_local_dependencies.sh
+./scripts/test_pipeline.sh
 ```
 
-### Perf Tool (CPU Cycles)
+The dependency checks exercise CoAP and MQTT-SN without packet capture. They accept a certificate name as an argument. The pipeline test also exercises packet capture, concurrent clients, retries on failure, aggregation and plotting. Find its results under `.deps/pipeline-test/plots`.
 
-Used for precise CPU cycle counting.
+### Run and analyze
+
+Compare classical and post-quantum PKI with a matched plain UDP baseline. Each command creates a new session. `-report` generates a Markdown report, summary CSV and PNG/PDF plots in `benchmark/data/plots/<protocol>/<session>`.
 
 ```bash
-sudo apt install linux-tools-generic linux-tools-$(uname -r)
+./benchmark/run_benchmarks.sh -protocol coap -n 5 -security pki,nosec -scenarios A,C \
+  -groups X25519,ML_KEM_768 -signatures EC_P256,ML_DSA_65 -iterations 3 -report -y
+
+./benchmark/run_benchmarks.sh -protocol mqttsn -n 5 -security pki,nosec -scenarios pub,sub \
+  -backend liboqs -iterations 3 -report -y
 ```
 
-**Ubuntu 24.04 with kernel 6.14 bug**: The `linux-tools-6.14.x` packages are missing the `perf` binary ([Bug #2117159](https://bugs.launchpad.net/ubuntu/+source/linux-hwe-6.14/+bug/2117159)). Apply this workaround:
+For an implementation comparison, run the **same** PKI workload twice with `-groups ML_KEM_768` and change only `-backend native` to `-backend liboqs`. Hold the client count, scheduling, network, certificate and hardware constant. See the [benchmark guide](benchmark/README.md) for all scenarios and [plot guide](libcoap-plots/README.md) for interpretation.
+
+## Raspberry Pi
+
+Use matching repository revisions on both hosts. Install the native build prerequisites, Python 3 and `iproute2` on the Pi. The server uses the Python standard library. Run the relevant builds on the Pi itself, including the adapter if testing liboqs. For MQTT-SN, start Mosquitto on the Pi.
 
 ```bash
-# Find a working perf and symlink it
-WORKING_PERF=$(ls /usr/lib/linux-tools-*/perf 2>/dev/null | head -1)
-sudo ln -sf "$WORKING_PERF" /usr/lib/linux-tools/$(uname -r)/perf
- 
-# Verify it works
-perf --version
+export JOBS=2
+./scripts/install_wolfssl.sh
+./scripts/install_liboqs_for_wolfssl.sh
+./scripts/install_libcoap.sh wolfssl --custom-server
+./scripts/install_paho_mqttsn_gateway.sh both
 ```
 
-The perf command can be configured in `config.env`:
+Set `RASPBERRY_PI_IP`, `RASPBERRY_PI_USER`, `RASPBERRY_PI_PATH` and `BRIDGE_INTERFACE` in `config.local.env` on the controller. Use the actual capture interface facing the Pi. The path may be absolute or start with `~/`. Verify SSH works in batch mode. The controller uses SSH to launch and stop each server. The broker settings, if customized, belong on the gateway host.
 
-- `PERF_CMD`: Command for local mode (default: `perf`)
-- `PERF_CMD_RPI`: Command for Raspberry Pi (default: `perf_5.10`)
-
-### Packet Capture
-
-Allow non-root packet capture for `tshark`:
+For new test credentials, run `./certs/generate_certs.sh --rasp` on the controller. This replaces local test keys, includes the Pi IP in the subject alternative names and copies leaf credentials and trust anchors to the Pi using rsync. Then try a short remote run.
 
 ```bash
-sudo usermod -aG wireshark $USER
-# Log out and back in to apply
+./benchmark/run_benchmarks.sh -rasp -protocol coap -n 5 -security pki,nosec \
+  -scenarios A,C -backend liboqs -iterations 3 -report -y
 ```
 
-## Troubleshooting
+- **Energy** is opt-in. `-energy` uses CodeCarbon locally for development. `-rasp -energy` uses the [FNIRSI meter](benchmark/energy/README.md) attached to the controller and measuring Pi power. Keep these sources separate.
+- **Cycles** come from `perf stat` on the CoAP server or gateway process, including startup and shutdown. The separate broker is excluded. Configure `PERF_CMD` locally or `PERF_CMD_RPI` on the Pi. The latter defaults to `perf_5.10` with a fallback to `perf`. Missing counters are blank. Use `BENCH_REQUIRE_PERF=true` to require them.
+- **Network** conditions can be configured through the [network emulation VM](network_emulation/README.md). `-network` only labels the run.
 
-If a benchmark crashes, you can cleanup old processes with:
+## Algorithms and backends
+
+| PKI selection | Values |
+|---|---|
+| ML-KEM | `ML_KEM_512`, `ML_KEM_768`, `ML_KEM_1024` |
+| Hybrid ML-KEM | `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `X25519MLKEM768` |
+| Legacy Kyber | `KYBER_LEVEL1`, `KYBER_LEVEL3`, `KYBER_LEVEL5` |
+| Hybrid Kyber | `P256_KYBER_LEVEL1`, `P384_KYBER_LEVEL3`, `P521_KYBER_LEVEL5` |
+| Classical groups | `P-256`, `P-384`, `P-521`, `X25519` |
+| Classical certificates | `RSA_2048`, `EC_P256`, `EC_ED25519` |
+| Post-quantum certificates | `ML_DSA_44`, `ML_DSA_65`, `ML_DSA_87`, `FALCON_LEVEL1`, `FALCON_LEVEL5` |
+
+`-groups all` selects 16 groups with native wolfSSL or the six ML-KEM groups with liboqs. `-signatures all` selects all eight certificates. The sweep applies to PKI. NoSec and PSK controls run once per scenario and iteration. PSK uses the wolfSSL default group, which can be hybrid. Check the recorded negotiation before interpreting it as a baseline.
+
+The [optional adapter](benchmark/oqs/kem.c) routes ML-KEM key generation, encapsulation and decapsulation through liboqs using wolfCrypt callbacks. wolfSSL handles DTLS, certificates, signatures and the elliptic-curve component of hybrids. Measurements include key conversion and callback costs. The runner checks DTLS version, group and liboqs operations at both endpoints. Rebuild the adapter after changing wolfSSL.
+
+### Other liboqs algorithms
+
+Use the separate primitive tests to explore algorithms without a corresponding wolfSSL DTLS group. For example, the default tools include HQC. These measurements cover individual operations and stay out of protocol reports.
 
 ```bash
-# For CoAP
-pgrep -f 'libcoap' | xargs -r kill -9
-
-# For MQTT-SN
-pgrep -f 'MQTT-SNGateway|mqttsn_client' | xargs -r kill -9
-pgrep -f 'mosquitto' | xargs -r kill -9
+./scripts/install_oqs_tools.sh
+.deps/oqs-tools/tests/test_kem HQC-1
+.deps/oqs-tools/tests/speed_kem -d 1 HQC-1
+.deps/oqs-tools/tests/test_sig ML-DSA-65
 ```
 
-To analyze PQC traffic using the OQS-enabled Wireshark docker image:
+Set `OQS_ALGORITHMS` to a semicolon-separated liboqs CMake list to select other primitives, or set it to an empty string for a full build. A new protocol group needs compatible negotiation and encoding support at both endpoints.
 
-```bash
-sudo ./scripts/oqs_wireshark.sh
-```
-and filter by
+## Pinned local builds
 
-```text
-udp.port==5684 || udp.port==5683
-```
+| Component | Revision | Purpose |
+|---|---|---|
+| wolfSSL | v5.9.4-stable | Shared DTLS and wolfCrypt implementation |
+| libcoap | `0e4d7650` on develop | CoAP client and server |
+| wolfMQTT | v2.2.0 | MQTT-SN client library |
+| QURSA Paho gateway | `102f690` | MQTT-SN to MQTT gateway |
+| QURSA clients | `8ab2a4b` | Publisher and subscriber with timing hooks |
+| OpenSSL | 3.6.5 | Certificate generation |
+| liboqs | 0.17.0 | Optional ML-KEM adapter, certificate provider and separate research tools |
+| oqs-provider | `4e35abd` on main | Falcon support for OpenSSL |
+
+The certificate installer uses a compatible oqs-provider revision because 0.12.0 references identifiers removed in liboqs 0.17.0. The libraries live under `.deps/local` and the certificate CLI under `.deps/openssl-local`. The installers leave system libraries and shell startup files alone.
+
+### Comparing runs across dependency versions
+
+Both timers are monotonic. CoAP starts just before `get_session` and ends after the response loop. Older clients started after `coap_send`. MQTT-SN measures the `sn_test` workflow through disconnect. These times include application work and any configured delays. Keep historical measurements separate when timing boundaries, credentials or builds differ.

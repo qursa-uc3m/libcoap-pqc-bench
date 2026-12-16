@@ -36,7 +36,7 @@
 
 /* ============================================================================
  * BENCHMARK TIMING HOOKS (added for libcoap-pqc-bench integration)
- * Mirrors the approach used in libcoap-patches/coap-client.c
+ * Mirrors the approach used in libcoap-patches/benchmark.patch
  * ============================================================================ */
 #include <time.h>
 #include <stdint.h>
@@ -44,7 +44,7 @@
 /* Function to get the current time in nanoseconds */
 static uint64_t get_current_time_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
@@ -54,7 +54,7 @@ static void append_time_to_file(unsigned long long total_time_ns) {
     char *repo_root = getenv("REPO_ROOT");
     /* Check for BENCH_DATA_DIR environment variable first (set by benchmark scripts) */
     char *bench_data_dir = getenv("BENCH_DATA_DIR");
-    char filepath[512];
+    char filepath[4096];
 
     if (bench_data_dir != NULL) {
         /* Use BENCH_DATA_DIR if set (allows flexible output directory) */
@@ -69,7 +69,7 @@ static void append_time_to_file(unsigned long long total_time_ns) {
 
     FILE *file = fopen(filepath, "a");  /* Open in append mode */
     if (file != NULL) {
-        fprintf(file, "%.3f\n", total_time_ns / 1000000000.0);
+        fprintf(file, "%.9f\n", total_time_ns / 1000000000.0);
         fclose(file);
     } else {
         perror("Failed to open time output file");
@@ -230,6 +230,15 @@ int sn_test(MQTTCtx *mqttCtx)
         goto exit;
     }
 
+#if defined(ENABLE_MQTT_TLS) && defined(WOLFSSL_DTLS)
+    if (mqttCtx->use_tls) {
+        WOLFSSL *ssl = mqttCtx->client.tls.ssl;
+        const char *group = wolfSSL_get_curve_name(ssl);
+        PRINTF("Negotiated %s group %s", wolfSSL_get_version(ssl),
+               group ? group : "none");
+    }
+#endif
+
     /* Set the Register callback used when the gateway
        assigns a new topic ID to a topic name. */
     rc = SN_Client_SetRegisterCallback(&mqttCtx->client, sn_reg_callback, NULL);
@@ -282,6 +291,10 @@ int sn_test(MQTTCtx *mqttCtx)
         /* Validate Connect Ack info */
         PRINTF("....MQTT-SN Connect Ack: Return Code %u",
                 connect->ack.return_code);
+        if (connect->ack.return_code != SN_RC_ACCEPTED) {
+            rc = MQTT_CODE_ERROR_NETWORK;
+            goto disconn;
+        }
     }
 
     /* Either the register or the subscribe block could be used to get the
@@ -303,6 +316,10 @@ int sn_test(MQTTCtx *mqttCtx)
         }
         PRINTF("....MQTT-SN Register Ack: rc = %d, topic id = %hu",
                 regist->regack.return_code, regist->regack.topicId);
+        if (rc != MQTT_CODE_SUCCESS || regist->regack.return_code != SN_RC_ACCEPTED) {
+            rc = MQTT_CODE_ERROR_NETWORK;
+            goto disconn;
+        }
     }
 
     {
@@ -338,28 +355,21 @@ int sn_test(MQTTCtx *mqttCtx)
     }
 
 disconn:
-    
-    rc = SN_Client_Disconnect(&mqttCtx->client);
-
-    PRINTF("MQTT Disconnect: %s (rc = %d)",
-        MqttClient_ReturnCodeToString(rc), rc);
-    if (rc != MQTT_CODE_SUCCESS) {
-        usleep(10000); // Add a small delay before retrying
-        goto disconn;
+    /* Preserve failures from connect/register/publish/subscribe. */
+    {
+        int status = SN_Client_Disconnect(&mqttCtx->client);
+        if (rc == MQTT_CODE_SUCCESS)
+            rc = status;
+        usleep(1000); /* Allow the local gateway to drain the publish. */
+        status = MqttClient_NetDisconnect(&mqttCtx->client);
+        if (rc == MQTT_CODE_SUCCESS)
+            rc = status;
     }
-
-    usleep(1000); /* This sleep seems necessary when running the client and Gateway (Paho MQTT-SN Gateway) on the same machine.
-    If not, when we run two sequential clients the Gateway fails to process both. Adding 1ms seems enough) */
-
-    rc = MqttClient_NetDisconnect(&mqttCtx->client);
-
-    PRINTF("MQTT Socket Disconnect: %s (rc = %d)",
-        MqttClient_ReturnCodeToString(rc), rc);
 
 exit:
 
-    /* BENCHMARK: Stop timing and record result */
-    {
+    /* Failed handshakes must not appear as fast measurements. */
+    if (rc == MQTT_CODE_SUCCESS) {
         uint64_t end_time = get_current_time_ns();
         uint64_t elapsed_ns = end_time - start_time;
         append_time_to_file(elapsed_ns);
@@ -412,17 +422,12 @@ int main(int argc, char** argv)
     int rc;
 #ifdef WOLFMQTT_SN
     MQTTCtx mqttCtx;
-    char* client_id;
+
 
     /* init defaults */
     mqtt_init_ctx(&mqttCtx);
     mqttCtx.app_name = "sn-client";
-    srand(time(NULL));
-    int random_num = rand() % 9000 + 1000;
-    
-    client_id = (char*)malloc(50);
-    snprintf(client_id, 50, "%s-%d", DEFAULT_CLIENT_ID"-SN", random_num);
-    mqttCtx.client_id = client_id;
+    mqttCtx.client_id = DEFAULT_CLIENT_ID"-SN";
 
     /* Settings for MQTT-SN gateway */
     mqttCtx.host = "localhost";

@@ -46,3 +46,8 @@ certs/data/
 !requirements.txt
 .old/
 *.csv.*
+
+# Local native dependencies and build products
+.deps/
+/liboqs/
+/oqs-provider/

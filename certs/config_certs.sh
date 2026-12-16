@@ -10,14 +10,14 @@ declare -A CERT_CONFIGS=(
     # RSA certificates
     ["RSA_2048"]="${CERT_BASE_DIR}/rsa/rsa_2048_entity_cert.pem;${CERT_BASE_DIR}/rsa/rsa_2048_entity_key.pem;${CERT_BASE_DIR}/rsa/rsa_2048_root_cert.pem"
     
-    # Dilithium certificates - different security levels
-    ["DILITHIUM_LEVEL2"]="${CERT_BASE_DIR}/dilithium/dilithium2_entity_cert.pem;${CERT_BASE_DIR}/dilithium/dilithium2_entity_key.pem;${CERT_BASE_DIR}/dilithium/dilithium2_root_cert.pem"
-    ["DILITHIUM_LEVEL3"]="${CERT_BASE_DIR}/dilithium/dilithium3_entity_cert.pem;${CERT_BASE_DIR}/dilithium/dilithium3_entity_key.pem;${CERT_BASE_DIR}/dilithium/dilithium3_root_cert.pem"
-    ["DILITHIUM_LEVEL5"]="${CERT_BASE_DIR}/dilithium/dilithium5_entity_cert.pem;${CERT_BASE_DIR}/dilithium/dilithium5_entity_key.pem;${CERT_BASE_DIR}/dilithium/dilithium5_root_cert.pem"
-    
+    # Standard ML-DSA certificates use different OIDs from draft Dilithium.
+    ["ML_DSA_44"]="${CERT_BASE_DIR}/mldsa/mldsa44_entity_cert.pem;${CERT_BASE_DIR}/mldsa/mldsa44_entity_key.pem;${CERT_BASE_DIR}/mldsa/mldsa44_root_cert.pem"
+    ["ML_DSA_65"]="${CERT_BASE_DIR}/mldsa/mldsa65_entity_cert.pem;${CERT_BASE_DIR}/mldsa/mldsa65_entity_key.pem;${CERT_BASE_DIR}/mldsa/mldsa65_root_cert.pem"
+    ["ML_DSA_87"]="${CERT_BASE_DIR}/mldsa/mldsa87_entity_cert.pem;${CERT_BASE_DIR}/mldsa/mldsa87_entity_key.pem;${CERT_BASE_DIR}/mldsa/mldsa87_root_cert.pem"
+
     # Falcon certificates - different security levels
-    ["FALCON_LEVEL1"]="${CERT_BASE_DIR}/falcon/falcon_level1_entity_cert.pem;${CERT_BASE_DIR}/falcon/falcon_level1_entity_key.pem;${CERT_BASE_DIR}/falcon/falcon_level1_root_cert.pem"
-    ["FALCON_LEVEL5"]="${CERT_BASE_DIR}/falcon/falcon_level5_entity_cert.pem;${CERT_BASE_DIR}/falcon/falcon_level5_entity_key.pem;${CERT_BASE_DIR}/falcon/falcon_level5_root_cert.pem"
+    ["FALCON_LEVEL1"]="${CERT_BASE_DIR}/falcon/falcon512_entity_cert.pem;${CERT_BASE_DIR}/falcon/falcon512_entity_key.pem;${CERT_BASE_DIR}/falcon/falcon512_root_cert.pem"
+    ["FALCON_LEVEL5"]="${CERT_BASE_DIR}/falcon/falcon1024_entity_cert.pem;${CERT_BASE_DIR}/falcon/falcon1024_entity_key.pem;${CERT_BASE_DIR}/falcon/falcon1024_root_cert.pem"
     
     # Elliptic Curve certificates
     ["EC_P256"]="${CERT_BASE_DIR}/ec/p256_entity_cert.pem;${CERT_BASE_DIR}/ec/p256_entity_key.pem;${CERT_BASE_DIR}/ec/p256_root_cert.pem"
@@ -33,7 +33,7 @@ list_cert_configs() {
     echo "-----------------------------------"
     
     # Define the order for displaying certificate types
-    declare -a order=("RSA_" "EC_" "DILITHIUM_" "FALCON_")
+    declare -a order=("RSA_" "EC_" "ML_DSA_" "FALCON_")
     
     # List certificates in the defined order
     for prefix in "${order[@]}"; do

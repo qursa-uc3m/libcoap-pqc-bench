@@ -8,26 +8,23 @@ This directory contains configuration templates for the MQTT-SN gateway used in 
 |------|-------------|
 | `gateway.conf` | Main gateway configuration with dynamic certificate placeholders |
 | `clients.conf` | Client configuration template |
+| `fragmented-hello.patch` | Route each peer's DTLS handshake on its own connected socket |
 
-## Certificate Handling
+## DTLS and concurrent clients
 
-The `gateway.conf` contains placeholder paths for DTLS certificates:
+The benchmark clients send an initial ClientHello without key shares. The gateway consumes that datagram on the listener and supplies it to wolfSSL with `wolfSSL_inject`. A connected socket receives that client's retry and fragmented key shares. Cookie exchange stays enabled. The gateway looks up each peer again after other clients disconnect and the connection array is compacted.
 
-- `DtlsCertsKey` - Server certificate path
-- `DtlsPrivKey` - Server private key path  
-- `DtlsCACertFile` - CA certificate for client verification
-
-These are **dynamically updated** by `mqttsn_benchmark_server.sh` at runtime based on the `-cert-config` parameter, mirroring how CoAP server handles certificates via `config_certs.sh`.
+The server wrapper renders `gateway.conf` in a private temporary directory. It sets `DtlsCertsKey` and `DtlsPrivKey` from `-cert-config`. Clients verify the gateway with the matching trust anchor. MQTT-SN uses server authentication only.
 
 ## Installation
 
-The `scripts/install_paho_mqttsn_gateway.sh` copies these templates to the gateway's bin directory during installation.
+The installer copies the templates, applies the DTLS patch and configures the gateway with the group list from `benchmark/groups.sh`. This includes classical groups for comparison runs. Rebuild the gateway after changing the list.
 
 ## Usage
 
 ```bash
 # Start gateway with specific certificate config
-./benchmark/mqttsn_benchmark_server.sh -sec-mode pki -cert-config DILITHIUM_LEVEL3
+./benchmark/mqttsn_benchmark_server.sh -sec-mode pki -cert-config ML_DSA_65
 
 # Start in nosec mode (no certificates)
 ./benchmark/mqttsn_benchmark_server.sh -sec-mode nosec

@@ -7,13 +7,13 @@ This directory contains tools and configurations for generating and managing cry
 The following certificate types are supported:
 
 - **RSA** - Traditional RSA certificates (RSA_2048)
-- **Dilithium** - Post-quantum signature algorithm at various security levels:
-  - DILITHIUM_LEVEL2 (equivalent to AES-128)
-  - DILITHIUM_LEVEL3 (equivalent to AES-192)
-  - DILITHIUM_LEVEL5 (equivalent to AES-256)
+- **ML-DSA** - Post-quantum signature algorithm at various security levels:
+  - ML_DSA_44
+  - ML_DSA_65
+  - ML_DSA_87
 - **Falcon** - Post-quantum signature algorithm at various security levels:
-  - FALCON_LEVEL1 (equivalent to AES-128)
-  - FALCON_LEVEL5 (equivalent to AES-256)
+  - FALCON_LEVEL1
+  - FALCON_LEVEL5
 - **Elliptic Curve** - Traditional elliptic curve certificates:
   - EC_P256 (NIST P-256 curve)
   - EC_ED25519 (Edwards curve 25519)
@@ -26,7 +26,7 @@ The certificates are organized in the following structure:
 certs/
 ├── config_certs.sh       # Certificate configuration utility
 ├── generate_certs.sh     # Certificate generation script
-├── dilithium/            # Dilithium certificates
+├── mldsa/               # ML-DSA certificates
 ├── falcon/               # Falcon certificates
 ├── rsa/                  # RSA certificates
 ├── ec/                   # Elliptic Curve certificates
@@ -35,24 +35,25 @@ certs/
 
 ## Certificate Generation
 
-To generate a full set of certificates for all supported algorithms, run:
+From the repository root, build the local certificate tools, then generate fresh chains. This replaces keys at the selected paths. Use `CERT_OUTPUT_DIR` to generate a separate test set.
 
 ```bash
-./generate_certs.sh
+./certs/oqs_prov_install/install_openssl3_and_oqs_provider.sh
+./certs/generate_certs.sh
 ```
 
 ### Options
 
 The certificate generation script supports the following options:
 
-- `--rasp` - Sync generated certificates to a Raspberry Pi after creation
+- `--rasp` - Copy test leaf certificates, leaf keys and CA certificates to the Raspberry Pi. Root keys stay local.
 - `--rpi-address ADDR` - Specify Raspberry Pi IP address (default: configured in config.env)
 - `--rpi-user USER` - Specify Raspberry Pi username (default: root)
 
 Example with custom Raspberry Pi settings:
 
 ```bash
-./generate_certs.sh --rasp --rpi-address 192.168.1.100 --rpi-user pi
+./certs/generate_certs.sh --rasp --rpi-address 192.168.1.100 --rpi-user pi
 ```
 
 ## Certificate Configuration
@@ -64,7 +65,7 @@ The `config_certs.sh` script provides utilities for managing certificate configu
 To see all available certificate configurations:
 
 ```bash
-./config_certs.sh --list
+./certs/config_certs.sh --list
 ```
 
 ### Validating a Configuration
@@ -72,7 +73,7 @@ To see all available certificate configurations:
 To check if a specific certificate configuration is valid and accessible:
 
 ```bash
-./config_certs.sh --validate DILITHIUM_LEVEL3
+./certs/config_certs.sh --validate ML_DSA_65
 ```
 
 ### Setting Up a Configuration
@@ -80,7 +81,7 @@ To check if a specific certificate configuration is valid and accessible:
 To create symbolic links for a specific certificate configuration:
 
 ```bash
-./config_certs.sh --setup DILITHIUM_LEVEL3
+./certs/config_certs.sh --setup ML_DSA_65
 ```
 
 This creates symbolic links in the certs directory pointing to the specific certificate files, making them easier to reference in benchmark scripts.
@@ -93,7 +94,7 @@ To install the provider:
 
 ```bash
 cd certs/oqs_prov_install
-./install_openssl3_and_oqs_provider.sh -p /opt/oqs_openssl3
+./install_openssl3_and_oqs_provider.sh
 ```
 
 ## Testing Certificates
@@ -101,11 +102,11 @@ cd certs/oqs_prov_install
 You can test the generated certificates to ensure they are properly signed and valid:
 
 ```bash
-./test_certs.sh --test-all
+./certs/test_certs.sh --test-all
 ```
 
 To test a specific certificate configuration:
 
 ```bash
-./test_certs.sh --test DILITHIUM_LEVEL3
+./certs/test_certs.sh --test ML_DSA_65
 ```

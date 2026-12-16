@@ -1,0 +1,167 @@
+diff --git a/examples/coap-client.c b/examples/coap-client.c
+index db72fbb6..a230e646 100644
+--- a/examples/coap-client.c
++++ b/examples/coap-client.c
+@@ -19,6 +19,7 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <errno.h>
++#include <time.h>
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
+@@ -1985,12 +1986,41 @@ get_session(coap_context_t *ctx,
+   return session;
+ }
+
++static void
++record_elapsed(const struct timespec *start) {
++  struct timespec end;
++  const char *dir = getenv("BENCH_DATA_DIR");
++  const char *root = getenv("REPO_ROOT");
++  char path[4096];
++  FILE *out;
++  int len;
++
++  clock_gettime(CLOCK_MONOTONIC, &end);
++  if (!dir && root)
++    len = snprintf(path, sizeof(path), "%s/benchmark/data/current/time_output.txt", root);
++  else
++    len = snprintf(path, sizeof(path), "%s/time_output.txt", dir ? dir : ".");
++  if (len < 0 || (size_t)len >= sizeof(path)) {
++    coap_log_err("Invalid timing output path\n");
++    return;
++  }
++  out = fopen(path, "a");
++  if (out) {
++    fprintf(out, "%.9f\n", (double)(end.tv_sec - start->tv_sec) +
++            (end.tv_nsec - start->tv_nsec) / 1e9);
++    fclose(out);
++  } else {
++    perror(path);
++  }
++}
++
+ int
+ main(int argc, char **argv) {
+   coap_context_t  *ctx = NULL;
+   coap_session_t *session = NULL;
+   coap_address_t dst;
+   int result = -1;
++  struct timespec start;
+   int exit_code = 0;
+   coap_pdu_t  *pdu;
+   static coap_str_const_t server;
+@@ -2347,6 +2377,7 @@ main(int argc, char **argv) {
+     the_token.s[0] = 0x01; /* a token */
+   }
+
++  clock_gettime(CLOCK_MONOTONIC, &start);
+   session = get_session(ctx,
+                         node_str[0] ? node_str : NULL,
+                         port_str[0] ? port_str : NULL,
+@@ -2440,9 +2471,11 @@ main(int argc, char **argv) {
+   resp_pdu = NULL;
+   result = coap_send_recv(session, pdu, &resp_pdu, wait_ms);
+   if (result >= 0) {
+-    if (response_handler(session, pdu, resp_pdu, coap_pdu_get_mid(resp_pdu))
++    if (COAP_RESPONSE_CLASS(coap_pdu_get_code(resp_pdu)) != 2 ||
++        response_handler(session, pdu, resp_pdu, coap_pdu_get_mid(resp_pdu))
+         != COAP_RESPONSE_OK) {
+       coap_log_err("Response PDU issue\n");
++      result = -1;
+     }
+     if (result < (int)wait_ms) {
+       wait_ms -= result;
+@@ -2481,6 +2514,8 @@ main(int argc, char **argv) {
+   }
+   coap_delete_pdu(pdu);
+   coap_delete_pdu(resp_pdu);
++  if (result < 0)
++    goto failed;
+
+   if (!is_mcast && !doing_observe && repeat_count == 1) {
+     quit = 1;
+@@ -2576,6 +2611,7 @@ main(int argc, char **argv) {
+     }
+   }
+
++  record_elapsed(&start);
+   exit_code = 0;
+
+ finish:
+diff --git a/src/coap_wolfssl.c b/src/coap_wolfssl.c
+index da4c4c57..1e814ef4 100644
+--- a/src/coap_wolfssl.c
++++ b/src/coap_wolfssl.c
+@@ -77,6 +77,7 @@
+
+ #include <wolfssl/options.h>
+ #include <wolfssl/ssl.h>
++#include <bench_oqs.h>
+ #include <wolfssl/wolfcrypt/settings.h>
+ #include <wolfssl/openssl/ssl.h>
+ #include <wolfssl/openssl/x509v3.h>
+@@ -922,21 +923,22 @@ coap_sock_write(WOLFSSL *ssl, char *in, int inl, void *ctx) {
+ }
+ #endif /* !COAP_DISABLE_TCP */
+
+-static void
++static int
+ coap_set_user_prefs(WOLFSSL_CTX *ctx) {
+-  (void)ctx;
+-
++  const char *groups = getenv("COAP_WOLFSSL_GROUPS");
+ #ifdef COAP_WOLFSSL_SIGALGS
+-  wolfSSL_CTX_set1_sigalgs_list(ctx, COAP_WOLFSSL_SIGALGS);
++  if (wolfSSL_CTX_set1_sigalgs_list(ctx, COAP_WOLFSSL_SIGALGS) != WOLFSSL_SUCCESS)
++    return 0;
+ #endif
+ #ifdef COAP_WOLFSSL_GROUPS
+-  int ret;
+-  ret = wolfSSL_CTX_set1_groups_list(ctx,
+-                                     (char *) COAP_WOLFSSL_GROUPS);
+-  if (ret != WOLFSSL_SUCCESS) {
+-    coap_log_debug("Failed to set group list\n");
+-  }
++  if (!groups || !*groups)
++    groups = COAP_WOLFSSL_GROUPS;
+ #endif
++  if (groups && *groups && wolfSSL_CTX_set1_groups_list(ctx, groups) != WOLFSSL_SUCCESS) {
++    coap_log_err("Unsupported wolfSSL group list: %s\n", groups);
++    return 0;
++  }
++  return 1;
+ }
+
+ /* Set up DTLS context if not already done */
+@@ -952,7 +954,8 @@ setup_dtls_context(coap_wolfssl_context_t *w_context) {
+     wolfSSL_CTX_set_min_proto_version(w_context->dtls.ctx,
+                                       DTLS1_2_VERSION);
+     wolfSSL_CTX_set_ex_data(w_context->dtls.ctx, 0, &w_context->dtls);
+-    coap_set_user_prefs(w_context->dtls.ctx);
++    if (!bench_kem_init(w_context->dtls.ctx) || !coap_set_user_prefs(w_context->dtls.ctx))
++      goto error;
+     memset(cookie_secret, 0, sizeof(cookie_secret));
+     if (!wolfSSL_RAND_bytes(cookie_secret, (int)sizeof(cookie_secret))) {
+       coap_dtls_log(COAP_LOG_WARN,
+@@ -1020,7 +1023,8 @@ setup_tls_context(coap_wolfssl_context_t *w_context) {
+       goto error;
+     wolfSSL_CTX_set_ex_data(w_context->tls.ctx, 0, &w_context->tls);
+     wolfSSL_CTX_set_min_proto_version(w_context->tls.ctx, TLS1_VERSION);
+-    coap_set_user_prefs(w_context->tls.ctx);
++    if (!coap_set_user_prefs(w_context->tls.ctx))
++      goto error;
+     wolfSSL_CTX_set_info_callback(w_context->tls.ctx, coap_dtls_info_callback);
+     wolfSSL_SetIORecv(w_context->tls.ctx, coap_sock_read);
+     wolfSSL_SetIOSend(w_context->tls.ctx, coap_sock_write);
+@@ -2521,6 +2525,9 @@ coap_dtls_receive(coap_session_t *session, const uint8_t *data, size_t data_len)
+         ssl_data = NULL;
+         coap_dtls_log(COAP_LOG_INFO, "*  %s: Using cipher: %s\n",
+                       coap_session_str(session), wolfSSL_get_cipher((ssl)));
++        const char *group = wolfSSL_get_curve_name(ssl);
++        coap_dtls_log(COAP_LOG_INFO, "Negotiated %s group %s\n",
++                      wolfSSL_get_version(ssl), group ? group : "none");
+ #if defined(WOLFSSL_DTLS_CID) && defined(WOLFSSL_DTLS13) && COAP_CLIENT_SUPPORT
+         if (session->type == COAP_SESSION_TYPE_CLIENT &&
+             session->proto == COAP_PROTO_DTLS) {

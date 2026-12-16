@@ -99,11 +99,11 @@ def save_energy_summary(state: MeasurementState, output_file: str, is_codecarbon
                         "Power (W)", "Max Power (W)", "Energy (Wh)"])
         writer.writerow([time.time(), f"{max_voltage:.6f}", f"{max_current:.6f}",
                         f"{avg_power:.6f}", f"{temp:.1f}", f"{avg_power:.6f}",
-                        f"{max_power:.6f}", f"{energy_wh:.6f}"])
+                        f"{max_power:.6f}", f"{energy_wh:.10f}"])
         writer.writerow(["-----------"] * 8)
         writer.writerow([time.time(), f"{max_voltage:.6f}", f"{max_current:.6f}",
                         f"{avg_power:.6f}", f"{temp:.1f}", f"{avg_power:.6f}",
-                        f"{max_power:.6f}", f"{energy_wh:.6f}"])
+                        f"{max_power:.6f}", f"{energy_wh:.10f}"])
         writer.writerow(["0", "0", "0", f"{power_std:.6f}", "0",
                         f"{power_std:.6f}", "0", f"{energy_std:.6f}"])
 
@@ -137,7 +137,7 @@ def print_summary(state: MeasurementState, duration: float = 0, is_codecarbon: b
 
     print("\n---------- Measurement Summary ----------", file=sys.stderr)
     print(f"Duration: {actual_duration:.2f} seconds", file=sys.stderr)
-    if not is_codecarbon and state.samples_count > 0:
+    if not is_codecarbon and state.samples_count > 0 and actual_elapsed > 0:
         print(f"Measurement elapsed time: {actual_elapsed:.2f} seconds", file=sys.stderr)
         print(f"Effective Sample Rate: {state.samples_count/actual_elapsed:.2f} sps", file=sys.stderr)
     print(f"Samples collected: {state.samples_count}", file=sys.stderr)
@@ -147,7 +147,7 @@ def print_summary(state: MeasurementState, duration: float = 0, is_codecarbon: b
     if not is_codecarbon:
         print(f"Maximum current: {state.max_current:.6f} A", file=sys.stderr)
         print(f"Maximum voltage: {state.max_voltage:.6f} V", file=sys.stderr)
-    print(f"Total energy: {energy_wh:.6f} Wh", file=sys.stderr)
+    print(f"Total energy: {energy_wh:.10f} Wh", file=sys.stderr)
     if is_codecarbon:
         print(f"CO2 emissions: {state.emissions_kg * 1000:.3f} g", file=sys.stderr)
     if state.temp_ema is not None and not is_codecarbon:
@@ -191,30 +191,15 @@ def merge_energy_data(energy_file: str, benchmark_file: str, verbose: bool = Fal
         std_power = float(energy_df.iloc[std_row_idx]["Power (W)"])
         std_energy = float(energy_df.iloc[std_row_idx]["Energy (Wh)"])
 
-        benchmark_df["Power (W)"] = None
-        benchmark_df["Max Power (W)"] = None
-        benchmark_df["Energy (Wh)"] = None
-
-        benchmark_separators = []
-        for i, row in benchmark_df.iterrows():
-            for col in benchmark_df.columns:
-                if isinstance(row[col], str) and '---' in str(row[col]):
-                    benchmark_separators.append(i)
-                    break
-
-        for i, row in benchmark_df.iterrows():
-            if i in benchmark_separators:
-                benchmark_df.at[i, "Power (W)"] = '------------'
-                benchmark_df.at[i, "Max Power (W)"] = '------------'
-                benchmark_df.at[i, "Energy (Wh)"] = '------------'
-            elif i == len(benchmark_df) - 1:
-                benchmark_df.at[i, "Power (W)"] = f"{std_power:.6f}"
-                benchmark_df.at[i, "Max Power (W)"] = "0.000000"
-                benchmark_df.at[i, "Energy (Wh)"] = f"{std_energy:.6f}"
-            else:
-                benchmark_df.at[i, "Power (W)"] = f"{mean_power:.6f}"
-                benchmark_df.at[i, "Max Power (W)"] = f"{mean_max_power:.6f}"
-                benchmark_df.at[i, "Energy (Wh)"] = f"{mean_energy:.6f}"
+        # Energy belongs to the whole run, never to individual timing rows.
+        sep = benchmark_df.index[benchmark_df.iloc[:, 0].astype(str).str.startswith("---")].item()
+        for col, average, std in [("Power (W)", mean_power, std_power),
+                                  ("Max Power (W)", mean_max_power, 0),
+                                  ("Energy (Wh)", mean_energy, std_energy)]:
+            benchmark_df[col] = None
+            benchmark_df.at[sep, col] = "------------"
+            benchmark_df.at[sep + 1, col] = average
+            benchmark_df.at[sep + 2, col] = std
 
         benchmark_df.to_csv(benchmark_file, index=False, sep=benchmark_delimiter)
         if verbose:

@@ -216,7 +216,7 @@ def setup_crc():
 
 def decode_packet(data, state, calculate_crc, time_interval, alpha, csv_writer, end_time=None, verbose=False):
     """Decode a data packet and update measurement state."""
-    if len(data) < 2 or data[1] != 0x04:
+    if len(data) < 62 or data[1] != 0x04:
         return False
     
     if calculate_crc:
@@ -231,6 +231,8 @@ def decode_packet(data, state, calculate_crc, time_interval, alpha, csv_writer, 
     t0 = time.time() - 4 * time_interval
     
     for i in range(4):
+        if end_time and t0 + i * time_interval > end_time:
+            return True
         offset = 2 + 15 * i
         
         voltage = (data[offset + 3] * 256 * 256 * 256 + data[offset + 2] * 256 * 256 +
@@ -256,8 +258,6 @@ def decode_packet(data, state, calculate_crc, time_interval, alpha, csv_writer, 
         elapsed = t - state.start_time
         state.last_elapsed_time = elapsed
 
-        if end_time and t > end_time:
-            return True
         
         state.samples_count += 1
         csv_writer.writerow([f"{state.samples_count}", f"{t:.6f}", f"{elapsed:.6f}",
@@ -361,6 +361,8 @@ def run(args) -> int:
                                     pass
                         else:
                             consecutive_errors += 1
+                            if consecutive_errors >= max_consecutive_errors:
+                                break
                     else:
                         consecutive_errors += 1
                         if consecutive_errors >= max_consecutive_errors:
@@ -394,4 +396,4 @@ def run(args) -> int:
                 except:
                     pass
     
-    return 0
+    return 0 if state.samples_count and consecutive_errors < max_consecutive_errors else 1

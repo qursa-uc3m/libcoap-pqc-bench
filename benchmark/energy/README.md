@@ -1,66 +1,28 @@
-# Energy Monitoring
+# Energy monitoring
 
-The energy monitoring system supports two backends:
-- **FNIRSI** - Physical USB power meters (FNB48, FNB58, C1) for accurate hardware measurements
-- **CodeCarbon** - Software-based estimation via Intel RAPL (for local testing without hardware)
+Enable energy monitoring with `-energy`. The controller starts the monitor before launching clients and requests a final reading after the last client exits. Energy is one observation per run. It includes scheduling and sampling overhead.
 
-## Usage
+- Local development uses CodeCarbon for a whole-machine estimate. Hardware support and sampling intervals affect accuracy, particularly for very short sessions.
+- With `-rasp -energy`, the controller reads an FNIRSI USB meter measuring the Pi's supply. Confirm that the meter is visible and reporting valid samples before collecting results.
 
-```bash
-# FNIRSI USB power meter (default)
-python3 energy_monitor.py --backend fnirsi --duration 30 --output ./test
-
-# CodeCarbon software estimation
-python3 energy_monitor.py --backend codecarbon --duration 30 --output ./test
-
-# Merge energy data into benchmark results
-python3 energy_monitor.py --merge ./energy.csv --benchmark ./results.csv
-```
-
----
-
-# FNIRSI USB Power Meter Setup
-
-This guide covers setup for FNIRSI FNB58 and compatible USB power meters.
-
-## Initial Setup
-
-### 1. Install Required Dependencies
-
-The script requires Python 3.6+ with the following packages:
+Use the controller environment (Python 3.10+). Run the remaining examples from `benchmark/` after activating the environment.
 
 ```bash
-# Create and activate a Python virtual environment (recommended)
-python -m venv .bench-env
 source .bench-env/bin/activate
-
-# Install required packages
-pip install hidapi crc pandas numpy
+cd benchmark
+python energy_monitor.py --backend codecarbon --duration 30 --output ./test
+python energy_monitor.py --backend fnirsi --duration 30 --output ./meter
 ```
 
-> Note: Our script uses `hidapi` instead of `pyusb`, which better handles the device as an HID device.
+## FNIRSI USB power meter setup
 
-> Note: The necessary dependencies are included in the requirements.txt file, but it does not harm to check if they had been correctly installed
+Install `benchmark/requirements.txt` on the controller. Check access to the meter's HID device with your local administrator. On Linux a device-specific udev rule can grant access to the active user. For an FNB58, verify the USB identifiers before installing a rule such as the following in `/etc/udev/rules.d/70-fnirsi.rules`.
 
-### 2. Set Up USB Permissions (One-time Setup)
-
-To avoid permission issues when accessing the USB device, create a udev rule:
-
-```bash
-# Create a new udev rule file
-sudo nano /etc/udev/rules.d/99-fnirsi.rules
-
-# Add this line to the file
-SUBSYSTEM=="usb", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="5558", MODE="0666"
-
-# Save and exit (Ctrl+O, Enter, Ctrl+X)
-
-# Apply the new rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+```text
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="5558", TAG+="uaccess"
 ```
 
-After configuring the udev rule, disconnect and reconnect your FNB58 meter for the changes to take effect.
+Reload udev rules and reconnect the meter.
 
 ## Verifying the Setup
 
@@ -114,25 +76,7 @@ python energy_monitor.py --duration 10 --verbose --output ./bench-tests/TEST2
 python energy_monitor.py --verbose --output ./bench-tests/continuous_test
 ```
 
-### Command Line Options
-
-```
-usage: energy_monitor.py [-h] [--output OUTPUT] [--duration DURATION] [--crc] [--identify] [--list-devices] [--verbose] [--alpha ALPHA] [--force-reset] [--retry RETRY] [--merge ENERGY_FILE] [--benchmark BENCH_FILE]
-
-options:
-  -h, --help            show this help message and exit
-  --output OUTPUT       Output file name (default: energy_data)
-  --duration DURATION   Duration to collect data in seconds (0 = infinite) (default: 0)
-  --crc                 Enable CRC checks for data integrity (default: False)
-  --identify            Just identify the connected device and exit (default: False)
-  --list-devices        List all USB devices and exit (default: False)
-  --verbose             Enable verbose output (default: False)
-  --alpha ALPHA         Set temperature smoothing factor (0-1) (default: 0.9)
-  --force-reset         Force USB device reset before starting (default: False)
-  --retry RETRY         Number of retry attempts for device operations (default: 3)
-  --merge ENERGY_FILE   Merge energy data from ENERGY_FILE into benchmark CSV
-  --benchmark BENCH_FILE Benchmark CSV file to merge energy data into
-```
+See `python energy_monitor.py --help` for options.
 
 ### Integrating with Benchmark Tests
 

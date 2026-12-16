@@ -100,9 +100,7 @@ def create_tracker(output_dir: str = None, measure_power_secs: float = 0.5):
             output_file="codecarbon_emissions.csv",
             measure_power_secs=measure_power_secs,
             log_level="error",
-            save_to_file=False,
-            save_to_api=False,
-            save_to_logger=False,
+            output_methods=[],
         )
     except Exception as e:
         print(f"Error creating tracker: {e}", file=sys.stderr)
@@ -132,8 +130,8 @@ def run_measurement(duration: float, output_file: str,
             csv_writer = csv.writer(csvfile)
             csv_writer.writerow(["sample", "timestamp", "elapsed", "energy_kwh_cumulative", "emissions_kg_cumulative"])
             
-            state.start_time = time.time()
             tracker.start()
+            state.start_time = time.time()
             
             if verbose:
                 print(f"Started energy tracking at {datetime.now().isoformat()}", file=sys.stderr)
@@ -175,12 +173,10 @@ def run_measurement(duration: float, output_file: str,
                     time_delta = current_time - last_sample_time
                     
                     try:
-                        tracker.flush()
+                        state.emissions_kg = tracker.flush() or 0.0
                         prev_energy = state.energy_kwh
                         if hasattr(tracker, '_total_energy'):
                             state.energy_kwh = tracker._total_energy.kWh
-                        if hasattr(tracker, '_total_emissions'):
-                            state.emissions_kg = tracker._total_emissions.kgCO2
                         
                         energy_delta_kwh = state.energy_kwh - prev_energy
                         if time_delta > 0 and energy_delta_kwh > 0:
@@ -196,24 +192,21 @@ def run_measurement(duration: float, output_file: str,
                     last_sample_time = current_time
                     csvfile.flush()
                 
-                time.sleep(0.1)
-            
+                time.sleep(0.01)
+
             tracker.stop()
+            final = tracker.final_emissions_data
+            state.energy_kwh = final.energy_consumed
+            state.emissions_kg = final.emissions
+            state.duration = final.duration
             state.end_time = time.time()
-            state.duration = state.end_time - state.start_time
-            
-            if hasattr(tracker, '_total_energy'):
-                state.energy_kwh = tracker._total_energy.kWh
-            if hasattr(tracker, '_total_emissions'):
-                state.emissions_kg = tracker._total_emissions.kgCO2
-                
-    except Exception as e:
-        print(f"Error during measurement: {e}", file=sys.stderr)
-        try:
-            tracker.stop()
-        except:
-            pass
-    
+            state.samples_count += 1
+            csv_writer.writerow([state.samples_count, state.end_time, state.duration,
+                                 state.energy_kwh, state.emissions_kg])
+    except Exception:
+        tracker.stop()
+        raise
+
     return state
 
 
@@ -241,6 +234,9 @@ def run(args) -> int:
         verbose=args.verbose
     )
     
+    if not state.samples_count or state.energy_kwh <= 0:
+        print("No CodeCarbon measurement available", file=sys.stderr)
+        return 1
     print_summary(state, args.duration, is_codecarbon=True)
     save_energy_summary(state, args.output + ".csv", is_codecarbon=True)
     return 0

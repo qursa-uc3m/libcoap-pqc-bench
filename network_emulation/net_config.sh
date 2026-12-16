@@ -189,8 +189,13 @@ show_current() {
 # Returns: fiducial, smart-factory, smart-home, public-transport, or unknown
 get_current_scenario() {
     local iface=$(get_interface)
-    local result=$(exec_cmd "tc qdisc show dev ${iface}" 2>&1)
-    
+    local result
+    if [[ $USE_LOCAL == true ]]; then
+        result=$(tc qdisc show dev "$iface") || { echo unknown; return; }
+    else
+        result=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "${VM_USER}@${VM_HOST}" "tc qdisc show dev ${iface}") || { echo unknown; return; }
+    fi
+
     if echo "$result" | grep -q "netem"; then
         local delay=$(echo "$result" | grep -oP 'delay \K[0-9.]+' | head -1)
         local loss=$(echo "$result" | grep -oP 'loss \K[0-9.]+' | head -1)

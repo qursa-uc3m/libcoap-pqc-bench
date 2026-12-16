@@ -10,9 +10,9 @@ This module provides a comprehensive solution for managing benchmark data:
 - Manages consistent file naming and organization
 
 Usage:
-  python benchmark_data_manager.py process [options]
-  python benchmark_data_manager.py merge [options]
-  python benchmark_data_manager.py aggregate [options]
+  python bench-data-manager.py process [options]
+  python bench-data-manager.py merge [options]
+  python bench-data-manager.py aggregate [options]
 """
 
 import os
@@ -23,6 +23,8 @@ import pandas as pd
 import argparse
 import glob
 from collections import Counter
+from pathlib import Path
+from results import aggregate, parse_name
 from typing import List, Optional
 
 class BenchmarkConfig:
@@ -40,7 +42,7 @@ class BenchmarkConfig:
                  client_auth: bool = False):
         self.security_mode = security_mode  # pki, psk, nosec
         self.algorithm = algorithm          # KYBER_LEVEL5, etc.
-        self.cert_type = cert_type          # DILITHIUM_LEVEL3, RSA_2048, etc.
+        self.cert_type = cert_type          # ML_DSA_65, RSA_2048, etc.
         self.clients = clients              # Number of clients
         self.observer_time = observer_time  # Observer time in seconds
         self.parallelization = parallelization  # background, parallel
@@ -52,6 +54,11 @@ class BenchmarkConfig:
     def from_filename(cls, filename: str) -> 'BenchmarkConfig':
         """Parse a benchmark configuration from a filename"""
         config = cls()
+        if "_stats_" in filename:
+            fields = parse_name(filename)
+            return cls(fields["mode"], fields["group"], fields["cert"], fields["n"],
+                       int(fields["seconds"] or 0), fields["parallel"], fields["scenario"],
+                       bool(fields["rasp"]), bool(fields["auth"]))
         
         # Extract basic properties
         config.rasp = "_rasp_" in filename
@@ -86,21 +93,15 @@ class BenchmarkConfig:
         elif "_parallel" in filename:
             config.parallelization = "parallel"
             
-        # Extract algorithm (only for pki)
+        # Groups can contain underscores, mixed case and hyphens. Split
+        # on the certificate family to preserve historical Kyber names too.
         if config.security_mode == "pki":
-            # This is a simplification - actual parsing would need to be more robust
-            # to handle different algorithm naming patterns
-            algorithm_match = re.search(r'stats_([A-Z0-9_]+)_', filename)
-            if algorithm_match:
-                config.algorithm = algorithm_match.group(1)
-        
-        # Extract certificate type (only for pki)
-        if config.security_mode == "pki":
-            # Again, this is simplified and would need to be more robust
-            cert_match = re.search(r'_([A-Z0-9_]+)_n', filename)
-            if cert_match:
-                config.cert_type = cert_match.group(1)
-                
+            match = re.search(
+                r'(?:stats|udp(?:_rasp)?(?:_(?:conv|mqttsn)_stats)?)_([A-Za-z0-9_-]+?)_'
+                r'((?:ML_DSA|DILITHIUM|RSA|EC|FALCON)_[A-Z0-9]+)_n\d+', filename)
+            if match:
+                config.algorithm, config.cert_type = match.groups()
+
         return config
     
     def to_filename(self) -> str:
@@ -240,6 +241,8 @@ class BenchmarkData:
                         print(f"Warning: No observer durations found after filtering")
                         return False
                 
+                if not times or not np.isfinite(times).all() or min(times) < 0:
+                    return False
                 self.raw_data['times'] = times
                 self.metrics['duration'] = np.mean(times)
                 return True
@@ -335,6 +338,8 @@ class BenchmarkData:
                     
                 # Convert to numpy array for easier calculations
                 data = np.array(data)
+                if not np.isfinite(data).all() or (data < 0).any():
+                    return False
                 
                 # Define column names for clarity
                 cols = ['frames_sent', 'bytes_sent', 'frames_received', 
@@ -380,10 +385,13 @@ class BenchmarkData:
                 mean_row_idx = len(df) - 2
                 
                 # Extract the energy metrics
-                self.metrics['power'] = float(df.iloc[mean_row_idx].get("Power (W)") or df.iloc[mean_row_idx].get("power"))
-                self.metrics['max_power'] = float(df.iloc[mean_row_idx].get("Max Power (W)") or df.iloc[mean_row_idx].get("max_power"))
-                self.metrics['energy'] = float(df.iloc[mean_row_idx].get("Energy (Wh)") or df.iloc[mean_row_idx].get("energy"))
-                
+                for metric, column in [("power", "Power (W)"), ("max_power", "Max Power (W)"),
+                                       ("energy", "Energy (Wh)")]:
+                    value = float(df.iloc[mean_row_idx][column])
+                    if not np.isfinite(value) or value < 0:
+                        return False
+                    self.metrics[metric] = value
+
                 # Store raw data
                 self.raw_data['energy'] = {
                     'power': self.metrics['power'],
@@ -541,7 +549,7 @@ class BenchmarkData:
                 rows.append(range_row)
             
             # Write to CSV
-            df = pd.DataFrame(rows)
+            df = pd.DataFrame(rows, columns=columns)
             df.to_csv(output_file, sep=';', index=False)
             
             print(f"Data saved to {output_file}")
@@ -591,32 +599,22 @@ class BenchmarkDataManager:
         
         config_filename = os.path.basename(stats_file) if stats_file else ""
         
-        # Load data from available sources
-        success = True
-        if time_file and os.path.exists(time_file):
-            success = success and benchmark.load_time_data(time_file, config_filename)
-        
-        if cycles_file and os.path.exists(cycles_file):
-            success = success and benchmark.load_cycles_data(cycles_file)
-            
-        if stats_file and os.path.exists(stats_file):
-            success = success and benchmark.load_network_stats(stats_file)
-            
-        if energy_file and os.path.exists(energy_file):
-            success = success and benchmark.load_energy_data(energy_file)
-            
-        if not success:
-            print("Warning: Some data files could not be processed")
-            
-        # Calculate statistics
+        for name, load in [(time_file, lambda f: benchmark.load_time_data(f, config_filename)),
+                           (cycles_file, benchmark.load_cycles_data),
+                           (stats_file, benchmark.load_network_stats),
+                           (energy_file, benchmark.load_energy_data)]:
+            if name and not load(name):
+                return None
+        if config and config.clients:
+            for field in ("times", "network_stats"):
+                if field in benchmark.raw_data and len(benchmark.raw_data[field]) != config.clients:
+                    print(f"Expected {config.clients} {field} records")
+                    return None
         benchmark.calculate_statistics()
-        
-        # Save to file if output_file is provided
-        if output_file:
-            benchmark.save_csv(output_file)
-            
+        if output_file and not benchmark.save_csv(output_file):
+            return None
         return benchmark
-    
+
     def process_from_directory(self, input_dir: str = None, 
                               output_dir: str = None) -> List[BenchmarkData]:
         """Process all benchmark data in a directory"""
@@ -628,15 +626,18 @@ class BenchmarkDataManager:
         
         # Find all the raw data files
         time_file = os.path.join(input_dir, "time_output.txt")
-        cycles_file = os.path.join(input_dir, "cycles_output.txt")
+        cycles_file = next((str(path) for path in [
+            Path(input_dir) / "cycles.txt", Path(input_dir) / "cycles_output.txt"
+        ] if path.is_file()), None)
         
         # Find Wireshark stats files
         stats_files = glob.glob(os.path.join(input_dir, "*.txt"))
         stats_files = [f for f in stats_files if "udp" in os.path.basename(f) and 
                   ("conv_stats" in os.path.basename(f) or "mqttsn_stats" in os.path.basename(f))]
         
-        # Find energy data files
-        energy_files = glob.glob(os.path.join(input_dir, "energy_*.csv"))
+        if len(stats_files) > 1:
+            print("Ambiguous time_output.txt. Process each attempt separately.")
+            return []
         
         results = []
         
@@ -648,14 +649,10 @@ class BenchmarkDataManager:
             # Parse configuration from filename
             config = BenchmarkConfig.from_filename(base_name)
             
-            # Find matching energy file if available
-            matching_energy = None
-            for energy_file in energy_files:
-                energy_base = os.path.basename(energy_file)
-                if base_name in energy_base:
-                    matching_energy = energy_file
-                    break
-            
+            matching_energy = next((str(path) for path in [
+                Path(input_dir) / "energy.csv", Path(input_dir) / ("energy" + base_name[3:] + ".csv")
+            ] if path.is_file()), None)
+
             # Generate output filename
             output_file = os.path.join(output_dir, f"{base_name}.csv")
             
@@ -675,94 +672,9 @@ class BenchmarkDataManager:
         return results
     
     def merge_energy_data(self, energy_file: str, benchmark_file: str) -> bool:
-        """Merge energy data into a benchmark results file"""
-        try:
-            # Check if files exist
-            if not os.path.exists(energy_file):
-                print(f"Error: Energy file {energy_file} not found")
-                return False
-            
-            if not os.path.exists(benchmark_file):
-                print(f"Error: Benchmark file {benchmark_file} not found")
-                return False
-            
-            # Read energy data
-            energy_df = pd.read_csv(energy_file, delimiter=';')
-            
-            # Find the mean and std rows
-            mean_row_idx = len(energy_df) - 2
-            std_row_idx = len(energy_df) - 1
-            
-            # Extract energy values
-            power = float(energy_df.iloc[mean_row_idx].get("Power (W)") or 
-                         energy_df.iloc[mean_row_idx].get("power"))
-            
-            max_power = float(energy_df.iloc[mean_row_idx].get("Max Power (W)") or 
-                             energy_df.iloc[mean_row_idx].get("max_power"))
-            
-            energy = float(energy_df.iloc[mean_row_idx].get("Energy (Wh)") or 
-                          energy_df.iloc[mean_row_idx].get("energy"))
-            
-            power_std = float(energy_df.iloc[std_row_idx].get("Power (W)") or 
-                             energy_df.iloc[std_row_idx].get("power") or 0)
-            
-            energy_std = float(energy_df.iloc[std_row_idx].get("Energy (Wh)") or 
-                              energy_df.iloc[std_row_idx].get("energy") or 0)
-            
-            # Read benchmark file
-            benchmark_df = pd.read_csv(benchmark_file, delimiter=';')
-            
-            # Add energy columns to benchmark dataframe
-            benchmark_df["Power (W)"] = None
-            benchmark_df["Max Power (W)"] = None
-            benchmark_df["Energy (Wh)"] = None
-            
-            # Find separator row in benchmark file
-            separator_idx = None
-            for i, row in benchmark_df.iterrows():
-                # Check if this is a separator row (contains dashes)
-                if isinstance(row.iloc[0], str) and '---' in row.iloc[0]:
-                    separator_idx = i
-                    break
-            
-            # If separator row was found, use it to identify mean and std rows
-            if separator_idx is not None:
-                mean_idx = separator_idx + 1
-                std_idx = separator_idx + 2
-                
-                # Set energy values
-                # Separator row
-                benchmark_df.at[separator_idx, "Power (W)"] = '------------'
-                benchmark_df.at[separator_idx, "Max Power (W)"] = '------------'
-                benchmark_df.at[separator_idx, "Energy (Wh)"] = '------------'
-                
-                # Mean row
-                benchmark_df.at[mean_idx, "Power (W)"] = power
-                benchmark_df.at[mean_idx, "Max Power (W)"] = max_power
-                benchmark_df.at[mean_idx, "Energy (Wh)"] = energy
-                
-                # Std row
-                benchmark_df.at[std_idx, "Power (W)"] = power_std
-                benchmark_df.at[std_idx, "Max Power (W)"] = 0
-                benchmark_df.at[std_idx, "Energy (Wh)"] = energy_std
-                
-                # Fill remaining rows with mean values
-                #for i in range(len(benchmark_df)):
-                #    if i != separator_idx and i != mean_idx and i != std_idx:
-                #        benchmark_df.at[i, "Power (W)"] = power
-                #        benchmark_df.at[i, "Max Power (W)"] = max_power
-                #        benchmark_df.at[i, "Energy (Wh)"] = energy
-            
-            # Write the updated benchmark file back
-            benchmark_df.to_csv(benchmark_file, index=False, sep=';')
-            
-            print(f"Successfully merged energy data into {benchmark_file}")
-            return True
-            
-        except Exception as e:
-            print(f"Error merging energy data: {e}")
-            return False
-    
+        from energy.base import merge_energy_data
+        return merge_energy_data(energy_file, benchmark_file)
+
     def detect_iterations(self, session_id: str, data_dir: str = None) -> int:
         """
         Auto-detect the number of iterations for a session.
@@ -777,7 +689,7 @@ class BenchmarkDataManager:
         Returns:
             Number of iterations found, or 0 if none found
         """
-        base_data_dir = data_dir or os.getcwd()
+        base_data_dir = data_dir or os.path.join(os.path.dirname(__file__), "data")
         raw_dir = os.path.join(base_data_dir, "raw") if os.path.isdir(os.path.join(base_data_dir, "raw")) else base_data_dir
         
         iterations = 0
@@ -827,7 +739,7 @@ class BenchmarkDataManager:
         Returns:
             Boolean indicating success or failure
         """
-        base_data_dir = data_dir or os.getcwd()
+        base_data_dir = data_dir or os.path.join(os.path.dirname(__file__), "data")
         
         # Auto-detect iterations if not provided
         if iterations is None:
@@ -842,9 +754,15 @@ class BenchmarkDataManager:
         agg_base = os.path.join(base_data_dir, "aggregated") if os.path.isdir(os.path.join(base_data_dir, "raw")) else base_data_dir
         output_dir = output_dir or self.session_agg_dir(agg_base, session_id)
         
-        # Make sure output directory exists
+        session = Path(self.session_raw_dir(raw_dir, session_id))
+        if (session / "attempts.csv").exists():
+            metadata = dict(line.split(": ", 1) for line in (session / "session_metadata.txt").read_text().splitlines()
+                            if ": " in line)
+            if "End Time" not in metadata or int(metadata.get("Failed runs", 1)) or int(metadata["Iterations"]) != iterations:
+                print("Incomplete session. Check attempts.csv and session_metadata.txt.")
+                return False
         os.makedirs(output_dir, exist_ok=True)
-        
+
         # Dictionary to store files grouped by name
         all_files = {}
         iterations_found = []
@@ -868,7 +786,7 @@ class BenchmarkDataManager:
             iterations_found.append(i)
                 
             # Find all CSV result files
-            csv_files = glob.glob(os.path.join(iteration_dir, "*.csv"))
+            csv_files = glob.glob(os.path.join(iteration_dir, "udp*.csv"))
             
             for file_path in csv_files:
                 file_name = os.path.basename(file_path)
@@ -879,336 +797,17 @@ class BenchmarkDataManager:
                     
                 all_files[file_name].append(file_path)
         
-        # Track success count
-        success_count = 0
-        
-        # Process each set of files
-        for file_name, file_paths in all_files.items():
-            # Skip energy files - they have a different format (only 5 rows)
-            # Energy data will be merged post-hoc from raw files into UDP files
-            if file_name.startswith('energy_'):
-                continue
-            
-            if len(file_paths) < 2:
-                # Just copy the file if only one iteration
-                if len(file_paths) == 1:
-                    output_path = os.path.join(output_dir, file_name)
-                    import shutil
-                    shutil.copy(file_paths[0], output_path)
-                    print(f"Only one iteration found for {file_name}, copied to {output_path}")
-                    success_count += 1
-                continue
-                
-            # Process multiple iterations
-            print(f"Aggregating {len(file_paths)} iterations for {file_name}")
-
-            
-            # Extract statistics from each file
-            stats_data = []
-            extended_data = []  # For min/max data
-            column_names = None
-            samples_per_iteration = []  # Track number of samples in each iteration
-            has_extended_stats = False
-            
-            for file_path in file_paths:
-                try:
-                    # Read the CSV file
-                    df = pd.read_csv(file_path, sep=';')
-                    
-                    # Store column names from the first file
-                    if column_names is None:
-                        column_names = df.columns.tolist()
-                    
-                    # Find separator row (row with dashes)
-                    separator_idx = None
-                    for i, row in df.iterrows():
-                        first_col = str(row.iloc[0]) if not pd.isna(row.iloc[0]) else ""
-                        if '---' in first_col or '-----------' in first_col:
-                            separator_idx = i
-                            break
-                    
-                    if separator_idx is None or separator_idx >= len(df) - 2:
-                        print(f"Warning: Could not find separator row in {file_path}")
-                        continue
-                    
-                    # Store number of data samples in this iteration
-                    samples_per_iteration.append(separator_idx)
-                    
-                    # Extract mean and std rows
-                    mean_row = df.iloc[separator_idx + 1].copy()
-                    std_row = df.iloc[separator_idx + 2].copy()
-                    
-                    # mode / below / above
-                    mode_row  = df.iloc[separator_idx + 3].copy()
-                    below_row = df.iloc[separator_idx + 4].copy()
-                    above_row = df.iloc[separator_idx + 5].copy()
-                    
-                    # Look for extended stats (min/max) if available
-                    extended_separator_idx = None
-                    for i in range(separator_idx + 6, len(df)):
-                        row = df.iloc[i]
-                        first_col = str(row.iloc[0]) if not pd.isna(row.iloc[0]) else ""
-                        if '======' in first_col:
-                            extended_separator_idx = i
-                            has_extended_stats = True
-                            break
-                    
-                    # Extract min/max/range if available
-                    if extended_separator_idx is not None and extended_separator_idx + 3 <= len(df):
-                        min_row = df.iloc[extended_separator_idx + 1].copy()
-                        max_row = df.iloc[extended_separator_idx + 2].copy()
-                        range_row = df.iloc[extended_separator_idx + 3].copy()
-                        
-                        # Convert to numeric values where possible
-                        for col in df.columns:
-                            if col in ['frames_sent', 'bytes_sent', 'frames_received', 'bytes_received', 'total_frames', 'total_bytes']:
-                                try:
-                                    min_row[col] = pd.to_numeric(min_row[col], errors='coerce')
-                                    max_row[col] = pd.to_numeric(max_row[col], errors='coerce')
-                                    range_row[col] = pd.to_numeric(range_row[col], errors='coerce')
-                                except:
-                                    pass
-                        
-                        extended_data.append((min_row, max_row, range_row))
-                    else:
-                        # If extended stats are expected but not found, create placeholders
-                        empty_row = pd.Series(['--'] * len(df.columns), index=df.columns)
-                        extended_data.append((empty_row, empty_row, empty_row))
-                    
-                    # Convert to numeric values where possible
-                    for row in (mean_row, std_row, mode_row, below_row, above_row):
-                        for col in df.columns:
-                            try:
-                                row[col] = pd.to_numeric(row[col], errors='coerce')
-                            except:
-                                pass  # Keep as is if cannot convert
-                    
-                    # Store for aggregation
-                    stats_data.append((mean_row, std_row, mode_row, below_row, above_row))
-                    
-                except Exception as e:
-                    print(f"Error processing {file_path}: {e}")
-                    continue
-            
-            # If no valid data was found, skip this file
-            if not stats_data or not column_names:
-                print(f"No valid data found for {file_name}")
-                continue
-            
-            # Prepare to build the aggregated file
-            rows = []
-            
-            # Add each iteration's mean and std values
-            for mean_row, std_row, modes, belows, aboves in stats_data:
-                # Add mean values row
-                rows.append(mean_row)
-                # Add std values row
-                rows.append(std_row)
-                # Add mode, below and above values
-                rows.append(modes)
-                rows.append(belows)
-                rows.append(aboves)
-                
-                # Add blank row between iterations for readability
-                blank_row = pd.Series([""] * len(column_names), index=column_names)
-                rows.append(blank_row)
-            
-            # Calculate aggregated statistics
-            # Extract mean, std, mode, below and above values
-            means, stds, modes, belows, aboves = zip(*stats_data)
-            
-            # Convert to DataFrames for easier calculations
-            means_df = pd.DataFrame(means)
-            stds_df  = pd.DataFrame(stds)
-            modes_df = pd.DataFrame(modes)
-            belows_df= pd.DataFrame(belows)
-            aboves_df= pd.DataFrame(aboves)
-
-            
-            # Number of iterations and samples
-            k = len(means_df)
-            
-            # Calculate average number of samples per iteration if we have data
-            n = int(np.mean(samples_per_iteration)) if samples_per_iteration else 1
-            N = n * k  # Total number of samples
-            
-            # Calculate overall mean (average of means)
-            overall_mean = means_df.mean(numeric_only=True)
-            
-            # Calculate average variance from standard deviations
-            avg_variance = stds_df.pow(2).mean(numeric_only=True)
-            
-            # Calculate variance of means (between-group variance)
-            means_variance = means_df.var(ddof=1, numeric_only=True) if k > 1 else pd.Series(0, index=means_df.columns)
-            
-            # Initialize total variance
-            total_variance = pd.Series(0, index=avg_variance.index, dtype='float64')
-            
-            # Calculate total variance using the correct pooled variance formula
-            if N > 1:
-                if n > 1:
-                    for col in avg_variance.index:
-                        if col in means_variance.index:
-                            if col == 'cpu_cycles':
-                                total_variance[col] = means_variance[col]
-                            else:
-                                total_variance[col] = ((n-1) * avg_variance[col] + n * means_variance[col]) / (N-1)
-                else:
-                    total_variance = means_variance
-            else:
-                total_variance = avg_variance
-            
-            # Calculate overall standard deviation
-            overall_std = np.sqrt(total_variance)
-            
-            mode_result = modes_df.mode(numeric_only=True)
-            if mode_result.empty:
-                overall_mode = pd.Series(['--'] * len(column_names), index=column_names)
-            else:
-                overall_mode = mode_result.iloc[0]
-            
-            overall_below = belows_df.mean(numeric_only=True).round()
-            overall_above = aboves_df.mean(numeric_only=True).round()
-            if overall_below.empty:
-                overall_below = pd.Series(['--'] * len(column_names), index=column_names)
-            if overall_above.empty:
-                overall_above = pd.Series(['--'] * len(column_names), index=column_names)
-            
-            # Add separator row
-            separator_row = pd.Series(["-" * 12] * len(column_names), index=column_names)
-            rows.append(separator_row)
-            
-            # Add aggregated mean row
-            rows.append(overall_mean)
-            
-            # Add aggregated std dev row
-            rows.append(overall_std)
-            
-            # append aggregated mode row
-            rows.append(overall_mode)
-
-            # append aggregated "below mode" row
-            rows.append(overall_below)
-
-            # append aggregated "above mode" row
-            rows.append(overall_above)
-            
-            # Handle extended statistics if available
-            if has_extended_stats and extended_data:
-                # Add separator for extended stats
-                extended_separator = pd.Series(["=" * 6] * len(column_names), index=column_names)
-                rows.append(extended_separator)
-                
-                # Extract min/max/range data
-                mins, maxs, ranges = zip(*extended_data)
-                
-                # Create DataFrames for min and max values
-                mins_df = pd.DataFrame(mins)
-                maxs_df = pd.DataFrame(maxs)
-                
-                # Focus on discrete metrics only
-                discrete_metrics = ['frames_sent', 'bytes_sent', 'frames_received', 'bytes_received', 
-                                  'total_frames', 'total_bytes']
-                
-                # Calculate overall min (minimum of minimums) for discrete metrics
-                overall_min_row = pd.Series(['--'] * len(column_names), index=column_names)
-                for col in discrete_metrics:
-                    if col in mins_df.columns:
-                        numeric_mins = pd.to_numeric(mins_df[col], errors='coerce')
-                        valid_mins = numeric_mins.dropna()
-                        if len(valid_mins) > 0:
-                            overall_min_row[col] = valid_mins.min()
-                rows.append(overall_min_row)
-                
-                # Calculate overall max (maximum of maximums) for discrete metrics
-                overall_max_row = pd.Series(['--'] * len(column_names), index=column_names)
-                for col in discrete_metrics:
-                    if col in maxs_df.columns:
-                        numeric_maxs = pd.to_numeric(maxs_df[col], errors='coerce')
-                        valid_maxs = numeric_maxs.dropna()
-                        if len(valid_maxs) > 0:
-                            overall_max_row[col] = valid_maxs.max()
-                rows.append(overall_max_row)
-                
-                # Calculate overall range for discrete metrics
-                overall_range_row = pd.Series(['--'] * len(column_names), index=column_names)
-                for col in discrete_metrics:
-                    if col in overall_min_row.index and col in overall_max_row.index:
-                        try:
-                            min_val = pd.to_numeric(overall_min_row[col], errors='coerce')
-                            max_val = pd.to_numeric(overall_max_row[col], errors='coerce')
-                            if pd.notna(min_val) and pd.notna(max_val):
-                                overall_range_row[col] = max_val - min_val
-                        except:
-                            pass
-                rows.append(overall_range_row)
-            
-            # Create the final DataFrame
-            agg_df = pd.DataFrame(rows, columns=column_names)
-            
-            # Save to file
-            output_path = os.path.join(output_dir, file_name)
-            agg_df.to_csv(output_path, index=False, sep=';')
-            print(f"Created aggregated file: {output_path}")
-            
-            # Post-hoc merge: Try to merge energy data from raw iteration files
-            # This handles cases where MEASURE_ENERGY was not set during benchmark
-            if 'udp_conv_stats' in file_name or 'udp_mqttsn_stats' in file_name:
-                if 'udp_conv_stats' in file_name:
-                    energy_file_name = file_name.replace('udp_conv_stats', 'energy_conv_stats')
-                else:
-                    energy_file_name = file_name.replace('udp_mqttsn_stats', 'energy_mqttsn_stats')
-                
-                # Look for energy file in the first raw iteration
-                energy_merged = False
-                for i in range(1, iterations + 1):
-                    session_dir = self.session_raw_dir(raw_dir, session_id)
-                    candidates = [
-                        os.path.join(session_dir, f"iter_{i}", energy_file_name),
-                        os.path.join(session_dir, f"iter_{i}", "energy-data", energy_file_name),
-                        os.path.join(raw_dir, f"{session_id}-{i}", energy_file_name),
-                        os.path.join(raw_dir, f"{session_id}-{i}", "energy-data", energy_file_name),
-                    ]
-                    for energy_path in candidates:
-                        if os.path.exists(energy_path):
-                            print(f"  Merging energy data from {os.path.relpath(energy_path, session_dir)}...")
-                            if self.merge_energy_data(energy_path, output_path):
-                                energy_merged = True
-                            break
-                    if energy_merged:
-                        break
-                
-                if not energy_merged:
-                    print(f"  No energy file found in any iteration for {energy_file_name}")
-            
-            success_count += 1
-
-
-            
-        if iterations_found:
-            # Define a subfolder for the iteration data
-            iterations_dir = os.path.join(output_dir, "iterations")
-            os.makedirs(iterations_dir, exist_ok=True)
-            
-            for i in iterations_found:
-                src_dir = os.path.join(raw_dir, f"{session_id}-{i}")
-                dst_dir = os.path.join(iterations_dir, f"{session_id}-{i}")
-                
-                if os.path.exists(src_dir):
-                    try:
-                        import shutil
-                        shutil.move(src_dir, dst_dir)
-                        print(f"Moved iteration {i} data to {dst_dir}")
-                    except Exception as e:
-                        print(f"Error moving iteration {i} data: {e}")
-                        
-        # Report success
-        if success_count > 0:
-            print(f"Successfully aggregated {success_count} of {len(all_files)} files")
-            return True
-        else:
-            print("No files were successfully aggregated")
+        if not all_files or len(iterations_found) != iterations:
+            print("No data or missing iterations")
             return False
+        for file_name, paths in all_files.items():
+            if len(paths) != iterations:
+                print(f"Incomplete configuration: {file_name}")
+                return False
+            aggregate(paths, Path(output_dir) / file_name)
+        print(f"Aggregated {len(all_files)} configurations into {output_dir}")
+        return True
+
 
 def process_command(args):
     """Process the command-line arguments and execute the appropriate action"""
@@ -1218,7 +817,8 @@ def process_command(args):
         # Process a single benchmark or all benchmarks in a directory
         if args.input_dir:
             print(f"Processing all benchmarks in {args.input_dir}")
-            manager.process_from_directory(args.input_dir, args.output_dir)
+            if not manager.process_from_directory(args.input_dir, args.output_dir):
+                return 1
         else:
             # Process a single benchmark from specified files
             if not (args.time_file or args.cycles_file or args.stats_file):
@@ -1242,14 +842,15 @@ def process_command(args):
                 f"{config.to_filename()}.csv"
             )
             
-            manager.process_benchmark(
+            if not manager.process_benchmark(
                 time_file=args.time_file,
                 cycles_file=args.cycles_file,
                 stats_file=args.stats_file,
                 energy_file=args.energy_file,
                 config=config,
                 output_file=output_file
-            )
+            ):
+                return 1
     
     elif args.command == 'merge':
         # Merge energy data into benchmark results
@@ -1316,7 +917,7 @@ def main():
     # Configuration options for process command
     process_parser.add_argument("--security-mode", choices=["pki", "psk", "nosec"], help="Security mode")
     process_parser.add_argument("--algorithm", help="Key exchange algorithm (e.g., KYBER_LEVEL5)")
-    process_parser.add_argument("--cert-type", help="Certificate type (e.g., DILITHIUM_LEVEL3)")
+    process_parser.add_argument("--cert-type", help="Certificate type (e.g., ML_DSA_65)")
     process_parser.add_argument("--clients", type=int, help="Number of clients")
     process_parser.add_argument("--observer-time", type=int, help="Observer time in seconds")
     process_parser.add_argument("--parallelization", choices=["background", "parallel"], help="Parallelization mode")

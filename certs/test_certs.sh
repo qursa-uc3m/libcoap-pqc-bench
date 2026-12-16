@@ -1,10 +1,10 @@
 #!/bin/bash
 
 # Set OPENSSL environment
-source "$(pwd)/openssl_env.sh"
+source "$(dirname "$0")/../openssl_env.sh"
 echo ""
 # Import certificate configuration
-source "$(pwd)/certs/config_certs.sh"
+source "$REPO_ROOT/certs/config_certs.sh"
 
 # Function to display usage information
 usage() {
