@@ -21,6 +21,10 @@ Each MQTT-SN role includes setup and disconnect. The publisher retains the exist
 ./benchmark/run_benchmarks.sh -protocol coap -n 5 -security pki,nosec -scenarios A,C \
   -groups X25519,ML_KEM_768 -signatures EC_P256,ML_DSA_65 -iterations 3 -report -y
 
+# After building both endpoints with --experimental-oqs
+./benchmark/run_benchmarks.sh -protocol coap -n 1 -security pki -scenarios A \
+  -backend oqs-experimental -groups HQC_1,FRODOKEM_640_SHAKE -report -y
+
 # Retain the same scenarios and select the liboqs implementation of ML-KEM
 ./benchmark/run_benchmarks.sh -protocol coap -n 5 -security pki,nosec -scenarios A,C \
   -backend liboqs -iterations 3 -report -y
@@ -48,8 +52,8 @@ Use `./benchmark/run_benchmarks.sh --help` for the full list and [supported algo
 | `-scenarios` | Defaults to `A,B,C` or `pub,sub` |
 | `-resources` | CoAP defaults to `time,async`. Select `example_data` explicitly. Use `async?N` or `-async-delay N` for delayed responses. |
 | `-s N` | Observe for N seconds on `time` or `example_data` |
-| `-backend` | `native` or `liboqs` for PKI. The latter requires the adapter on both machines. |
-| `-groups` and `-signatures` | Comma-separated lists or `all`. Defaults are `ML_KEM_768` and `ML_DSA_65`. PKI runs every selected combination. |
+| `-backend` | For PKI, use `native` for the wolfSSL baseline, [`oqs-experimental`](../README.md#experimental-dtls-groups) for HQC/FrodoKEM, or `liboqs` for the optional ML-KEM callback on both endpoints. |
+| `-groups` and `-signatures` | Comma-separated lists or `all`. Defaults are `ML_KEM_768` (`HQC_1` for `oqs-experimental`) and `ML_DSA_65`. PKI runs every selected combination. |
 | `-client-auth yes` | CoAP PKI client authentication with the test credential |
 | `-parallelization` | Sequential by default. `background` starts concurrent processes. `parallel` uses GNU parallel. Observe defaults to background. |
 | `-iterations N` | Repeat the complete selection N times. The default is one. |

@@ -55,7 +55,7 @@ SCENARIOS="A,B,C"       # Default scenarios: A,B,C for CoAP; pub,sub for MQTT-SN
 NETWORK_CONDITION=""    # Network condition label for data organization
 
 # Algorithm configuration (new flags: -groups and -signatures)
-GROUPS_LIST="ML_KEM_768"  # Default KEM group
+GROUPS_LIST=""  # Choose the default once the backend is known.
 SIGNATURES_LIST="ML_DSA_65"  # Default signature algorithm
 
 # Available algorithm lists for "all" option
@@ -89,7 +89,7 @@ show_help() {
     echo "  -pause SECONDS        Pause between runs (defaults in config.env)"
     echo "  -rasp                 Enable RASP server mode (default: local server)"
     echo "  -energy               CodeCarbon locally or FNIRSI with -rasp"
-    echo "  -backend NAME         native (default) or liboqs (PKI ML-KEM groups)"
+    echo "  -backend NAME         native (default), liboqs (ML-KEM callback), or oqs-experimental"
     echo "  -report               Aggregate and plot this session after completion"
     echo "  -cert-filter PATTERN  Only run certificate configs matching pattern (comma-separated)"
     echo "  -security MODES       Security modes to test (comma-separated: pki,psk,nosec)"
@@ -107,6 +107,7 @@ show_help() {
     echo "  -groups GROUPS        KEM groups, comma separated (default ML_KEM_768)"
     echo "                        'all' selects $ALL_GROUPS"
     echo "                        with -backend liboqs, all selects $OQS_GROUPS"
+    echo "                        with -backend oqs-experimental, all selects $EXPERIMENTAL_GROUPS (default HQC_1)"
     echo "  -signatures SIGS      Certificate types, comma separated (default ML_DSA_65)"
     echo "                        'all' selects $ALL_SIGNATURES"
     echo "  -y                    Skip confirmation prompts"
@@ -177,6 +178,9 @@ check_dependencies() {
     fi
     if [[ $BACKEND == liboqs ]]; then
         [[ -f $REPO_ROOT/.deps/local/lib/bench_oqs.so ]] || fail "Run scripts/install_liboqs_for_wolfssl.sh"
+    elif [[ $BACKEND == oqs-experimental ]]; then
+        grep -q 'wolfssl/oqs_groups.def' "$REPO_ROOT/.deps/local/include/wolfssl/ssl.h" ||
+            fail "Build both endpoints with scripts/install_wolfssl.sh --experimental-oqs"
     fi
     "$PYTHON" -c 'import numpy, pandas' || fail "Install benchmark/requirements.txt"
     if [[ $REPORT == true ]]; then
@@ -408,12 +412,9 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -groups)
-            if [ "$2" = "all" ]; then
-                GROUPS_LIST="$ALL_GROUPS"
-            else
-                # Accept the previous spelling for the NIST curves.
-                GROUPS_LIST=$(sed -E 's/(^|,)P(256|384|521)\b/\1P-\2/g' <<< "$2")
-            fi
+            # Accept the previous spelling for the NIST curves.
+            [[ -n $2 ]] || fail "Empty group list"
+            GROUPS_LIST=$(sed -E 's/(^|,)P(256|384|521)\b/\1P-\2/g' <<< "$2")
             shift 2
             ;;
         -signatures)
@@ -487,7 +488,7 @@ if ! [[ "$ITERATIONS" =~ ^[0-9]+$ ]] || [ "$ITERATIONS" -lt 1 ]; then
 fi
 
 # Apply protocol-aware scenario default
-[[ $BACKEND == native || $BACKEND == liboqs ]] || fail "Use native or liboqs"
+[[ $BACKEND == native || $BACKEND == liboqs || $BACKEND == oqs-experimental ]] || fail "Use native, liboqs or oqs-experimental"
 if [[ $RASP_SERVER == true ]]; then
     LOCAL_MODE=false
     ENERGY_MONITOR_TYPE=fnirsi
@@ -529,8 +530,12 @@ if [[ $SECURITY_MODES == *pki* ]]; then
     allowed=$ALL_GROUPS
     if [[ $BACKEND == liboqs ]]; then
         allowed=$OQS_GROUPS
-        [[ $GROUPS_LIST != "$ALL_GROUPS" ]] || GROUPS_LIST=$allowed
+    elif [[ $BACKEND == oqs-experimental ]]; then
+        allowed=$EXPERIMENTAL_GROUPS
+        GROUPS_LIST=${GROUPS_LIST:-HQC_1}
     fi
+    GROUPS_LIST=${GROUPS_LIST:-ML_KEM_768}
+    [[ $GROUPS_LIST != all ]] || GROUPS_LIST=$allowed
     validate_list "$GROUPS_LIST" "$allowed"
     if [[ -n $CERT_CONFIGS_FILTER && -z ${SIG_EXPLICIT:-} ]]; then SIGNATURES_LIST=$ALL_SIGNATURES; fi
     validate_list "$SIGNATURES_LIST" "$ALL_SIGNATURES"
@@ -549,8 +554,8 @@ if [[ $SECURITY_MODES == *pki* ]]; then
     [[ -n $cert_configs ]] || fail "No matching certificates"
     SIGNATURES_LIST=${cert_configs:1}
     SIGNATURES_LIST=${SIGNATURES_LIST// /,}
-elif [[ $BACKEND == liboqs ]]; then
-    fail "liboqs requires a PKI run"
+elif [[ $BACKEND != native ]]; then
+    fail "$BACKEND requires a PKI run"
 fi
 check_dependencies
 log INFO "PKI KEM backend: $BACKEND"

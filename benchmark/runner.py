@@ -24,6 +24,10 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 env = os.environ
+WOQS_REVISION = (HERE / "oqs/woqs.rev").read_text().strip()
+GROUPS_REVISION = (HERE / "oqs/groups.rev").read_text().strip()
+EXPERIMENTAL_KEMS = dict(line.split() for line in
+                         (HERE / "oqs/experimental-groups.txt").read_text().splitlines())
 
 
 def options():
@@ -40,7 +44,8 @@ def options():
     p.add_argument("-confirm", choices=["con", "non"], default="con")
     p.add_argument("-s", type=int)
     p.add_argument("-parallelization", choices=["background", "parallel"])
-    p.add_argument("-backend", choices=["native", "liboqs"], default=env.get("BENCH_KEM_BACKEND", "native"))
+    p.add_argument("-backend", choices=["native", "liboqs", "oqs-experimental"],
+                   default=env.get("BENCH_KEM_BACKEND", "native"))
     p.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--listen-host", help=argparse.SUPPRESS)
     p.add_argument("--listen-port", type=int, help=argparse.SUPPRESS)
@@ -77,13 +82,27 @@ def options():
         a.port = a.listen_port or a.port
     if not a.pki:
         a.backend = "native"
-    env["BENCH_KEM_BACKEND"] = a.backend
+    # Only the ML-KEM control needs the dynamically loaded callback.
+    if a.backend == "oqs-experimental":
+        check_groups_build(ROOT / ".deps/local")
+        env.pop("BENCH_KEM_BACKEND", None)
+    else:
+        env["BENCH_KEM_BACKEND"] = a.backend
     env["LC_ALL"] = "C"
     return a
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_groups_build(prefix):
+    marker = prefix / "share/woqs-groups.rev"
+    library = prefix / "lib/libwolfssl.so"
+    if not (marker.is_file() and library.is_file() and
+            marker.read_text().split() == [GROUPS_REVISION, digest(library)]):
+        raise RuntimeError("Missing or stale wolfssl-oqs-groups build. "
+                           "Run scripts/install_wolfssl.sh --experimental-oqs")
 
 
 def server_command(a, work):
@@ -133,7 +152,10 @@ def stop(proc, sig=signal.SIGTERM, timeout=5):
 
 
 def serve(a, work):
-    env.pop("COAP_WOLFSSL_GROUPS", None)  # Only clients constrain the group.
+    env.pop("COAP_WOLFSSL_GROUPS", None)
+    env.pop("BENCH_GATEWAY_GROUPS", None)
+    if a.backend == "oqs-experimental":
+        env["COAP_WOLFSSL_GROUPS" if a.coap else "BENCH_GATEWAY_GROUPS"] = ":".join(EXPERIMENTAL_KEMS)
     cmd = server_command(a, work)
     binary = Path(cmd[0])
     if listening(a.port):
@@ -177,6 +199,7 @@ def serve(a, work):
         raise RuntimeError("Missing performance counter")
     print(json.dumps({"cycles": value, "machine": os.uname().machine,
                       "binary": binary.name, "binary_sha256": digest(binary),
+                      "groups_revision": GROUPS_REVISION if a.backend == "oqs-experimental" else None,
                       "wolfssl_sha256": digest(ROOT / ".deps/local/lib/libwolfssl.so"),
                       "adapter_sha256": digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None}))
 
@@ -206,6 +229,8 @@ def server(a, work):
             if proc.returncode:
                 raise RuntimeError(f"Server failed. See {log.name}")
             result.update(json.loads(output))
+            if a.backend == "oqs-experimental" and result.get("groups_revision") != GROUPS_REVISION:
+                raise RuntimeError("Server and client wolfssl-oqs-groups revisions differ")
         finally:
             if proc.poll() is None:
                 proc.stdin.close()
@@ -405,21 +430,37 @@ def verify(a, work, group):
         raise RuntimeError(f"Expected {a.n} consistent DTLS 1.3 negotiations, got {matches}")
     if a.pki and matches[0][1] != expected:
         raise RuntimeError(f"Requested {group}, negotiated {matches[0][1]}")
-    # A hybrid group names the classical component too. The callback logs
-    # only the ML-KEM primitive, e.g. X25519MLKEM768 uses ML-KEM-768.
     server_log = (work / "server.log").read_text(errors="replace")
-    if a.backend == "liboqs":
+    endpoints = [("client", client), ("server", server_log)]
+    if a.backend != "liboqs" and any("wolfssl-oqs-callback " in log for _, log in endpoints):
+        raise RuntimeError(f"Unexpected ML-KEM callback in {a.backend} run")
+    if a.backend == "native":
+        if any(re.search(r"liboqs (keygen|encaps|decaps) ", log) for _, log in endpoints):
+            raise RuntimeError("Unexpected liboqs operations in native run")
+        return matches[0][1]
+
+    if a.backend == "oqs-experimental":
+        if group not in EXPERIMENTAL_KEMS:
+            raise RuntimeError(f"No experimental group mapping for {group}")
+        kem = EXPERIMENTAL_KEMS[group]
+    else:
+        # Hybrid group names include the classical component. The callback
+        # logs only the KEM, e.g. X25519MLKEM768 uses ML-KEM-768.
         size = re.search(r"ML_?KEM_?(512|768|1024)$", group)
         if not size:
             raise RuntimeError(f"No liboqs ML-KEM mapping for {group}")
         kem = f"ML-KEM-{size[1]}"
-        for log, operation in [(client, "keygen"), (client, "decaps"), (server_log, "encaps")]:
-            observed = re.findall(rf"liboqs {operation} (\S+)", log)
-            if len(observed) < a.n or set(observed) != {kem}:
-                raise RuntimeError(f"Expected at least {a.n} liboqs {operation} operations "
-                                   f"using {kem}, saw {len(observed)} with {set(observed)}")
-    elif any(re.search(r"liboqs (keygen|encaps|decaps) ", log) for log in (client, server_log)):
-        raise RuntimeError("Unexpected liboqs operations in native run")
+    for log, operation in [(client, "keygen"), (client, "decaps"), (server_log, "encaps")]:
+        observed = re.findall(rf"liboqs {operation} (\S+)", log)
+        if len(observed) < a.n or set(observed) != {kem}:
+            raise RuntimeError(f"Expected at least {a.n} liboqs {operation} operations "
+                               f"using {kem}, saw {len(observed)} with {set(observed)}")
+    if a.backend == "liboqs":
+        for side, log in endpoints:
+            revisions = set(re.findall(r"wolfssl-oqs-callback (\S+)", log))
+            if revisions != {WOQS_REVISION}:
+                raise RuntimeError(f"Expected wolfssl-oqs-callback {WOQS_REVISION} on {side}. "
+                                   "Rebuild with scripts/install_liboqs_for_wolfssl.sh")
     return matches[0][1]
 
 
@@ -429,7 +470,10 @@ def run(a):
     group = env.get("BENCH_GROUP")
     if group is None and (ROOT / "algorithm.txt").exists():
         group = (ROOT / "algorithm.txt").read_text().partition("\n")[0].strip()
-    group = group if a.pki and group and group != "N/A" else ("ML_KEM_768" if a.pki else "")
+    default = "HQC_1" if a.backend == "oqs-experimental" else "ML_KEM_768"
+    group = group if a.pki and group and group != "N/A" else (default if a.pki else "")
+    if (group in EXPERIMENTAL_KEMS) != (a.backend == "oqs-experimental"):
+        raise ValueError("Experimental groups require -backend oqs-experimental and vice versa")
     if (group and not re.fullmatch(r"[a-zA-Z0-9_-]+", group)) or (
             a.backend == "liboqs" and "MLKEM" not in group.replace("_", "")):
         raise ValueError("Invalid group for selected backend")
@@ -472,6 +516,7 @@ def run(a):
         args += ["--energy-file", work / "energy.csv"]
     sp.run(args, check=True)
     metadata.update(group=group, negotiated=negotiated, backend=a.backend, energy=monitor,
+                    callback_revision=WOQS_REVISION if a.backend == "liboqs" else None,
                     client_sha256=digest(client_command(a)[0]),
                     client_wolfssl_sha256=digest(ROOT / ".deps/local/lib/libwolfssl.so"),
                     client_adapter_sha256=digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None,

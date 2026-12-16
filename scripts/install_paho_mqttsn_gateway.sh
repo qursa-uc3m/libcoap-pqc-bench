@@ -14,6 +14,7 @@ build_gateway() {
         require_wolfssl
         install_oqs_header
         apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/fragmented-hello.patch"
+        apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/mqttsn-gateway-config/experimental-groups.patch"
         args+=(-DSSL_LIB=wolfssl -DWOLFSSL_GROUPS="${ALL_GROUPS//,/:}"
                -DWOLFSSL_LIBRARY="$PREFIX/lib/libwolfssl.so" -DWOLFSSL_INCLUDE_DIR="$PREFIX/include")
     fi

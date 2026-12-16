@@ -47,3 +47,15 @@ install_oqs_header() {
         cat "$REPO_ROOT/benchmark/oqs/bench_oqs.h"
     } > "$PREFIX/include/bench_oqs.h"
 }
+
+# Check source identity before running an external build or compiling a callback.
+checkout_oqs_extension() {
+    local dir=$1 repo=$2 revision=$3
+    [[ $revision =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid revision for $repo" >&2; exit 1; }
+    checkout_dependency "$dir" "$repo" "$revision"
+    if [[ $(git -C "$dir" rev-parse HEAD) != "$revision" ]] ||
+       [[ -n $(git -C "$dir" status --porcelain) ]]; then
+        echo "Expected clean $repo sources at $revision in $dir" >&2
+        exit 1
+    fi
+}

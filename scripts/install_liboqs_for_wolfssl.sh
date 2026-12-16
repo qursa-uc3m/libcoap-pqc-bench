@@ -11,8 +11,14 @@ cmake --build "$dir/build" -j "$JOBS"
 cmake --install "$dir/build"
 
 if [[ -f "$PREFIX/include/wolfssl/options.h" ]]; then
-    "${CC:-cc}" -O2 -Wall -Wextra -fPIC -shared -I"$PREFIX/include" \
-        "$REPO_ROOT/benchmark/oqs/kem.c" "$PREFIX/lib/liboqs.a" \
+    callback="$REPO_ROOT/.deps/wolfssl-oqs-callback"
+    revision=$(<"$REPO_ROOT/benchmark/oqs/woqs.rev")
+    checkout_oqs_extension "$callback" "${WOQS_REPO:-qursa-uc3m/wolfssl-oqs-callback}" "$revision"
+    # Compile against the exact wolfSSL and static liboqs used by this build.
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -fPIC -shared \
+        -I"$callback/include" -I"$PREFIX/include" -DWOQS_REVISION="\"$revision\"" \
+        "$REPO_ROOT/benchmark/oqs/adapter.c" "$callback/src/woqs.c" "$PREFIX/lib/liboqs.a" \
         -L"$PREFIX/lib" -Wl,-rpath,"$PREFIX/lib" -Wl,-z,defs -lwolfssl -lm \
-        -o "$PREFIX/lib/bench_oqs.so"
+        -o "$PREFIX/lib/bench_oqs.so.new"
+    mv "$PREFIX/lib/bench_oqs.so.new" "$PREFIX/lib/bench_oqs.so"
 fi

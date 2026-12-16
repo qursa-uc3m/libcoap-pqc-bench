@@ -17,7 +17,8 @@ import pandas as pd
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from results import aggregate, parse_name, read_iteration
-from runner import network, verify
+from runner import (EXPERIMENTAL_KEMS, GROUPS_REVISION, WOQS_REVISION,
+                    check_groups_build, digest, network, verify)
 from energy.base import MeasurementState, merge_energy_data, save_energy_summary
 from energy.fnirsi_backend import decode_packet
 
@@ -44,6 +45,9 @@ class Pipeline(unittest.TestCase):
     def test_invalid_cli(self):
         for flags in [["-security", "psk", "-protocol", "mqttsn"],
                       ["-backend", "liboqs", "-groups", "X25519"],
+                      ["-backend", "liboqs", "-groups", "HQC_1"],
+                      ["-backend", "native", "-groups", "HQC_1"],
+                      ["-backend", "oqs-experimental", "-groups", "ML_KEM_768"],
                       ["-groups", "ML_KEM_768,bad"], ["-n"]]:
             proc = subprocess.run([HERE / "run_benchmarks.sh", "-n", "1", "-y", *flags],
                                   capture_output=True, timeout=4)
@@ -71,16 +75,52 @@ class Pipeline(unittest.TestCase):
         server = self.root / "server.log"
         for group, size in [("ML_KEM_768", 768), ("X25519MLKEM768", 768),
                             ("SecP384r1MLKEM1024", 1024)]:
-            negotiated = f"Negotiated DTLSv1.3 group {group}\n"
+            revision = f"wolfssl-oqs-callback {WOQS_REVISION}\n"
+            negotiated = revision + f"Negotiated DTLSv1.3 group {group}\n"
             client.write_text(negotiated + f"liboqs keygen ML-KEM-{size}\nliboqs decaps ML-KEM-{size}\n")
-            server.write_text(f"liboqs encaps ML-KEM-{size}\n")
+            server.write_text(revision + f"liboqs encaps ML-KEM-{size}\n")
             self.assertEqual(verify(args, self.root, group), group)
+            server.write_text(f"wolfssl-oqs-callback old\nliboqs encaps ML-KEM-{size}\n")
+            with self.assertRaisesRegex(RuntimeError, "on server"):
+                verify(args, self.root, group)
             server.write_text("liboqs encaps ML-KEM-512\n")
             with self.assertRaisesRegex(RuntimeError, "encaps"):
                 verify(args, self.root, group)
-            server.write_text(f"liboqs encaps ML-KEM-{size}\n")
+            server.write_text(revision + f"liboqs encaps ML-KEM-{size}\n")
             client.write_text(negotiated + f"liboqs keygen ML-KEM-512\nliboqs decaps ML-KEM-{size}\n")
             with self.assertRaisesRegex(RuntimeError, "keygen"):
+                verify(args, self.root, group)
+
+    def test_experimental_build_is_pinned_to_revision_and_library(self):
+        marker = self.root / "share/woqs-groups.rev"
+        library = self.root / "lib/libwolfssl.so"
+        marker.parent.mkdir()
+        library.parent.mkdir()
+        library.write_bytes(b"experimental")
+        for revision in ["", "older"]:
+            marker.write_text(f"{revision} {digest(library)}\n")
+            with self.assertRaisesRegex(RuntimeError, "stale"):
+                check_groups_build(self.root)
+        marker.write_text(f"{GROUPS_REVISION} {digest(library)}\n")
+        check_groups_build(self.root)
+        library.write_bytes(b"stock")
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            check_groups_build(self.root)
+
+    def test_experimental_group_needs_matching_liboqs_operations(self):
+        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="oqs-experimental")
+        for group, kem in EXPERIMENTAL_KEMS.items():
+            client = self.root / "client.log"
+            server = self.root / "server.log"
+            client.write_text(f"Negotiated DTLSv1.3 group {group}\n"
+                              f"liboqs keygen {kem}\nliboqs decaps {kem}\n")
+            server.write_text(f"liboqs encaps {kem}\n")
+            self.assertEqual(verify(args, self.root, group), group)
+            server.write_text(f"wolfssl-oqs-callback {WOQS_REVISION}\nliboqs encaps {kem}\n")
+            with self.assertRaisesRegex(RuntimeError, "Unexpected ML-KEM callback"):
+                verify(args, self.root, group)
+            server.write_text("liboqs encaps ML-KEM-768\n")
+            with self.assertRaisesRegex(RuntimeError, "encaps"):
                 verify(args, self.root, group)
 
     def test_native_rejects_adapter_activity(self):

@@ -9,6 +9,7 @@ This directory contains configuration templates for the MQTT-SN gateway used in 
 | `gateway.conf` | Main gateway configuration with dynamic certificate placeholders |
 | `clients.conf` | Client configuration template |
 | `fragmented-hello.patch` | Route each peer's DTLS handshake on its own connected socket |
+| `experimental-groups.patch` | Allow the runner to select private-use groups for a single gateway process |
 
 ## DTLS and concurrent clients
 
@@ -18,7 +19,7 @@ The server wrapper renders `gateway.conf` in a private temporary directory. It s
 
 ## Installation
 
-The installer copies the templates, applies the DTLS patch and configures the gateway with the group list from `benchmark/groups.sh`. This includes classical groups for comparison runs. Rebuild the gateway after changing the list.
+The installer copies the templates, applies the DTLS patches and configures the gateway with the default group list from `benchmark/groups.sh`. This includes classical groups for comparison runs. Rebuild the gateway after changing the default list. For [experimental DTLS groups](../../README.md#experimental-dtls-groups), the runner sets `BENCH_GATEWAY_GROUPS` only on the gateway process. Both peers need the experimental wolfSSL build.
 
 ## Usage
 

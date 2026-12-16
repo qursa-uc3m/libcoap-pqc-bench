@@ -14,8 +14,34 @@ export BENCH_DATA_DIR
 BENCH_DATA_DIR=$(mktemp -d)
 cd "$BENCH_DATA_DIR"
 pids=()
+gateway_pid=
+backend=${BENCH_KEM_BACKEND:-native}
+case "$backend" in
+    native) ;;
+    liboqs)
+        ALL_GROUPS=$OQS_GROUPS
+        revision=$(<"$root/benchmark/oqs/woqs.rev")
+        ;;
+    oqs-experimental)
+        ALL_GROUPS=$EXPERIMENTAL_GROUPS
+        # These groups call liboqs directly, without the ML-KEM callback.
+        unset BENCH_KEM_BACKEND
+        export COAP_WOLFSSL_GROUPS=${ALL_GROUPS//,/:}
+        export BENCH_GATEWAY_GROUPS=$COAP_WOLFSSL_GROUPS
+        ;;
+    *) echo "Invalid KEM backend $backend" >&2; exit 1 ;;
+esac
 cleanup() {
     local status=$?
+    # Paho's worker loops handle SIGINT. Let the gateway release its
+    # shared-memory keys before a subsequent benchmark reuses the directory.
+    if [[ -n ${gateway_pid:-} ]]; then
+        kill -INT "$gateway_pid" 2>/dev/null || true
+        for ((i=0; i<100; i++)); do
+            kill -0 "$gateway_pid" 2>/dev/null || break
+            sleep .1
+        done
+    fi
     for pid in "${pids[@]}"; do
         kill -TERM "$pid" 2>/dev/null || true
     done
@@ -45,13 +71,11 @@ sed -e 's/^BrokerPortNo=.*/BrokerPortNo=31883/' \
     -e "s|^DtlsPrivKey=.*|DtlsPrivKey=$key|" \
     "$root/benchmark/mqttsn-gateway-config/gateway.conf" > gateway.conf
 "$gateway" -f "$PWD/gateway.conf" >gateway.log 2>&1 &
-pids+=("$!")
+gateway_pid=$!
+pids+=("$gateway_pid")
 sleep 1
 kill -0 "${pids[@]}"
 
-if [[ ${BENCH_KEM_BACKEND:-native} == liboqs ]]; then
-    ALL_GROUPS=$OQS_GROUPS
-fi
 IFS=, read -ra groups <<< "$ALL_GROUPS"
 for group in "${groups[@]}"; do
     echo "$signature with $group"
@@ -64,19 +88,28 @@ for group in "${groups[@]}"; do
         -h 127.0.0.1 -p 31000 -t -A "$ca" >mqtt.log 2>&1
     for log in coap.log mqtt.log; do
         grep -Fq "Negotiated DTLSv1.3 group $expected" "$log"
-        if [[ ${BENCH_KEM_BACKEND:-native} == liboqs ]]; then
+        if [[ $backend == liboqs ]]; then
+            grep -Fq "wolfssl-oqs-callback $revision" "$log"
+        fi
+        if [[ $backend != native ]]; then
             grep -q 'liboqs keygen' "$log"
             grep -q 'liboqs decaps' "$log"
         fi
     done
 done
-if [[ ${BENCH_KEM_BACKEND:-native} == liboqs ]]; then
+if [[ $backend != native ]]; then
     for log in server.log gateway.log; do
+        if [[ $backend == liboqs ]]; then
+            grep -Fq "wolfssl-oqs-callback $revision" "$log"
+        fi
         [[ $(grep -c 'liboqs encaps' "$log") -ge ${#groups[@]} ]]
     done
 fi
-MQTT_WOLFSSL_GROUPS=ML_KEM_768 timeout 10 "$clients/sn-sub" \
+subscriber_group=ML_KEM_768
+if [[ $backend == oqs-experimental ]]; then subscriber_group=HQC_1; fi
+MQTT_WOLFSSL_GROUPS="$subscriber_group" timeout 10 "$clients/sn-sub" \
     -h 127.0.0.1 -p 31000 -t -A "$ca" >subscriber.log 2>&1
+grep -Fq "Negotiated DTLSv1.3 group $subscriber_group" subscriber.log
 grep -q 'Received SUBSCRIBE' broker.log
 [[ $(grep -c 'Received PUBLISH' broker.log) == "${#groups[@]}" ]]
 [[ $(wc -l < time_output.txt) == $((2 * ${#groups[@]} + 1)) ]]

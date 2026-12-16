@@ -176,6 +176,9 @@ def report(session, output=None):
     if metadata.get("PKI KEM backend") == "liboqs":
         text += ["liboqs handles the ML-KEM operations. Times include key conversion. "
                  "Signatures and any hybrid elliptic-curve operations use wolfSSL.", ""]
+    elif metadata.get("PKI KEM backend") == "oqs-experimental":
+        text += ["Experimental private-use DTLS groups use liboqs directly for key exchange "
+                 "and wolfSSL for authentication.", ""]
     sections = summary.groupby(["scenario", "resource"])
     for (scenario, resource), rows in sections:
         if rows.configuration.duplicated().any():
