@@ -1,0 +1,82 @@
+diff --git a/examples/coap-client.c b/examples/coap-client.c
+index a230e64..008bd3d 100644
+--- a/examples/coap-client.c
++++ b/examples/coap-client.c
+@@ -20,6 +20,7 @@
+ #include <sys/stat.h>
+ #include <errno.h>
+ #include <time.h>
++#include <bench_events.h>
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
+@@ -2021,6 +2022,7 @@ main(int argc, char **argv) {
+   coap_address_t dst;
+   int result = -1;
+   struct timespec start;
++  unsigned remaining = bench_messages();
+   int exit_code = 0;
+   coap_pdu_t  *pdu;
+   static coap_str_const_t server;
+@@ -2395,6 +2397,9 @@ main(int argc, char **argv) {
+     goto failed;
+   }
+   global_session = session;
++  if (getenv("BENCH_CLIENT"))
++    fprintf(stderr, "BENCH port %u\n", (unsigned)coap_address_get_port(
++              coap_session_get_addr_local(session)));
+   /*
+    * Prime the base token value, which coap_session_new_token() will increment
+    * every time it is called to get an unique token.
+@@ -2429,6 +2434,9 @@ main(int argc, char **argv) {
+   if (flags & FLAGS_BLOCK)
+     set_blocksize();
+
++  /* Each synchronous GET gets a fresh token and message ID on this session. */
++next_request:
++  bench_event("request");
+   /* Send the first (and may be only PDU) */
+   if (payload.length) {
+     /* Create some new data to use for this iteration */
+@@ -2517,6 +2525,12 @@ main(int argc, char **argv) {
+   if (result < 0)
+     goto failed;
+
++  bench_event("operation");
++  if (remaining > 1 && method == COAP_REQUEST_GET && !doing_observe && !is_mcast) {
++    remaining--;
++    goto next_request;
++  }
++
+   if (!is_mcast && !doing_observe && repeat_count == 1) {
+     quit = 1;
+   }
+diff --git a/src/coap_wolfssl.c b/src/coap_wolfssl.c
+index 1e814ef..ddca4f8 100644
+--- a/src/coap_wolfssl.c
++++ b/src/coap_wolfssl.c
+@@ -78,6 +78,7 @@
+ #include <wolfssl/options.h>
+ #include <wolfssl/ssl.h>
+ #include <bench_oqs.h>
++#include <bench_events.h>
+ #include <wolfssl/wolfcrypt/settings.h>
+ #include <wolfssl/openssl/ssl.h>
+ #include <wolfssl/openssl/x509v3.h>
+@@ -2291,6 +2292,7 @@ coap_dtls_new_client_session(coap_session_t *session) {
+ #if defined(WOLFSSL_DTLS13) && defined(WOLFSSL_SEND_HRR_COOKIE)
+   wolfSSL_NoKeyShares(ssl);
+ #endif /* WOLFSSL_DTLS13 && WOLFSSL_SEND_HRR_COOKIE */
++  bench_event("dtls_start");
+   r = wolfSSL_connect(ssl);
+   if (r == -1) {
+     int ret = wolfSSL_get_error(ssl, r);
+@@ -2510,6 +2512,8 @@ coap_dtls_receive(coap_session_t *session, const uint8_t *data, size_t data_len)
+
+   session->dtls_event = -1;
+   r = wolfSSL_read(ssl, pdu, (int)sizeof(pdu));
++  if (in_init && wolfSSL_is_init_finished(ssl))
++    bench_event("dtls_ready");
+   if (r > 0) {
+     coap_log_debug("*  %s: dtls:  recv %4d bytes\n",
+                    coap_session_str(session), r);

@@ -40,6 +40,7 @@
  * ============================================================================ */
 #include <time.h>
 #include <stdint.h>
+#include <bench_events.h>
 
 /* Function to get the current time in nanoseconds */
 static uint64_t get_current_time_ns(void) {
@@ -280,6 +281,7 @@ int sn_test(MQTTCtx *mqttCtx)
         PRINTF("MQTT-SN Connect: gateway = %s : %d",
                 mqttCtx->host, mqttCtx->port);
         /* Send Connect and wait for Connect Ack */
+        bench_event("connect");
         rc = SN_Client_Connect(&mqttCtx->client, connect);
 
         if (rc != MQTT_CODE_SUCCESS) {
@@ -297,6 +299,7 @@ int sn_test(MQTTCtx *mqttCtx)
         }
     }
 
+    bench_event("connack");
     /* Either the register or the subscribe block could be used to get the
        topic ID. Both are done here as an example of using the API. */
     {
@@ -322,7 +325,7 @@ int sn_test(MQTTCtx *mqttCtx)
         }
     }
 
-    {
+    for (unsigned i = 0; i < bench_messages(); i++) {
         /* Publish Topic */
         XMEMSET(&mqttCtx->publishSN, 0, sizeof(SN_Publish));
         mqttCtx->publishSN.retain = 0;
@@ -342,7 +345,11 @@ int sn_test(MQTTCtx *mqttCtx)
         mqttCtx->publishSN.buffer = (byte*)TEST_MESSAGE;
         mqttCtx->publishSN.total_len = (word16)XSTRLEN(TEST_MESSAGE);
 
+        bench_event("request");
         rc = SN_Client_Publish(&mqttCtx->client, &mqttCtx->publishSN);
+        if (rc == MQTT_CODE_SUCCESS && mqttCtx->qos == MQTT_QOS_1 &&
+                mqttCtx->publishSN.resp.return_code != SN_RC_ACCEPTED)
+            rc = MQTT_CODE_ERROR_NETWORK;
 
         PRINTF("MQTT-SN Publish: topic id = %hu, rc = %d\r\nPayload = %s",
                 *(word16*)mqttCtx->publishSN.topic_name,
@@ -351,7 +358,7 @@ int sn_test(MQTTCtx *mqttCtx)
         if (rc != MQTT_CODE_SUCCESS) {
             goto disconn;
         }
-        goto disconn;
+        bench_event("operation");
     }
 
 disconn:
@@ -360,7 +367,8 @@ disconn:
         int status = SN_Client_Disconnect(&mqttCtx->client);
         if (rc == MQTT_CODE_SUCCESS)
             rc = status;
-        usleep(1000); /* Allow the local gateway to drain the publish. */
+        if (mqttCtx->qos == MQTT_QOS_0)
+            usleep(1000); /* Preserve the legacy QoS 0 drain interval. */
         status = MqttClient_NetDisconnect(&mqttCtx->client);
         if (rc == MQTT_CODE_SUCCESS)
             rc = status;

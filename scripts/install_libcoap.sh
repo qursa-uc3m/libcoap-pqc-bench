@@ -29,7 +29,12 @@ export CPPFLAGS
 if ! $skip_clone; then
     checkout_dependency "$dir" obgm/libcoap 0e4d76502cff2183e781af34f03d3b86e69145b0
 fi
-apply_benchmark_patch "$dir" "$REPO_ROOT/benchmark/libcoap-patches/benchmark.patch"
+patches="$REPO_ROOT/benchmark/libcoap-patches"
+if ! git -C "$dir" apply --reverse --check "$patches/events.patch" 2>/dev/null; then
+    apply_benchmark_patch "$dir" "$patches/benchmark.patch"
+    apply_benchmark_patch "$dir" "$patches/events.patch"
+fi
+CPPFLAGS="-I$REPO_ROOT/benchmark ${CPPFLAGS:-}"
 cd "$dir"
 if [[ $mode == default ]]; then
     ./autogen.sh

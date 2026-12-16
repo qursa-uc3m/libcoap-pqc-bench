@@ -39,6 +39,7 @@ require_wolfssl() {
         echo "Build the local wolfSSL first with scripts/install_wolfssl.sh" >&2
         exit 1
     fi
+    install -m 644 "$REPO_ROOT/benchmark/bench_events.h" "$PREFIX/include/bench_events.h"
 }
 
 install_oqs_header() {

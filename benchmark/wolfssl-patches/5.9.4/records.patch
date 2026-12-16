@@ -1,0 +1,26 @@
+--- a/src/dtls13.c
++++ b/src/dtls13.c
+@@ -26,6 +26,7 @@
+ #include <wolfssl/error-ssl.h>
+ #include <wolfssl/internal.h>
+ #include <wolfssl/ssl.h>
++#include <stdio.h>
+ #include <wolfssl/wolfcrypt/aes.h>
+ #include <wolfssl/wolfcrypt/kdf.h>
+
+@@ -1047,6 +1048,8 @@
+     ret = Dtls13SendFragment(ssl, message, outputSize, (word16)length,
+         handshakeType, hashOutput, Dtls13SendNow(ssl, handshakeType));
+
++    if (ret == 0 || ret == WC_NO_ERR_TRACE(WANT_WRITE))
++        fprintf(stderr, "BENCH record initial %d\n", (int)handshakeType);
+     if (rtxRecord != NULL) {
+         if (ret == 0 || ret == WC_NO_ERR_TRACE(WANT_WRITE))
+             Dtls13RtxAddRecord(&ssl->dtls13Rtx, rtxRecord);
+@@ -1725,5 +1728,6 @@
+         if (ret != 0 && ret != WC_NO_ERR_TRACE(WANT_WRITE))
+             return ret;
+
++        fprintf(stderr, "BENCH record retransmit %d\n", (int)r->handshakeType);
+         if (r->rnIdx >= DTLS13_RETRANS_RN_SIZE)
+             r->rnIdx = 0;

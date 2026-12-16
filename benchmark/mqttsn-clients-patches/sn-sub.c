@@ -40,6 +40,7 @@
  * ============================================================================ */
 #include <time.h>
 #include <stdint.h>
+#include <bench_events.h>
 
 /* Function to get the current time in nanoseconds */
 static uint64_t get_current_time_ns(void) {
@@ -279,6 +280,7 @@ int sn_test(MQTTCtx *mqttCtx)
         PRINTF("MQTT-SN Connect: gateway = %s : %d",
                 mqttCtx->host, mqttCtx->port);
         /* Send Connect and wait for Connect Ack */
+        bench_event("connect");
         rc = SN_Client_Connect(&mqttCtx->client, connect);
 
         if (rc != MQTT_CODE_SUCCESS) {
@@ -296,6 +298,7 @@ int sn_test(MQTTCtx *mqttCtx)
         }
     }
 
+    bench_event("connack");
     /* Either the register or the subscribe block could be used to get the
        topic ID. Both are done here as an example of using the API. */
     {
@@ -334,6 +337,7 @@ int sn_test(MQTTCtx *mqttCtx)
         subscribe.packet_id = mqtt_get_packetid();
 
         PRINTF("MQTT-SN Subscribe: topic name = %s", subscribe.topicNameId);
+        bench_event("request");
         rc = SN_Client_Subscribe(&mqttCtx->client, &subscribe);
 
         PRINTF("....MQTT-SN Subscribe Ack: topic id = %hu, rc = %d",
@@ -342,6 +346,7 @@ int sn_test(MQTTCtx *mqttCtx)
         if ((rc == 0) && (subscribe.subAck.return_code == SN_RC_ACCEPTED)) {
             /* Topic ID is returned in SubAck */
             topicID = subscribe.subAck.topicId;
+            bench_event("operation");
         } else {
             rc = MQTT_CODE_ERROR_NETWORK;
         }
