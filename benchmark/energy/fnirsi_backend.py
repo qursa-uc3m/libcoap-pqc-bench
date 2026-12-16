@@ -229,6 +229,7 @@ def decode_packet(data, state, calculate_crc, time_interval, alpha, csv_writer, 
         state.start_time = time.time() - 4 * time_interval
     
     t0 = time.time() - 4 * time_interval
+    monotonic = time.monotonic() - 4 * time_interval
     
     for i in range(4):
         if end_time and t0 + i * time_interval > end_time:
@@ -262,7 +263,8 @@ def decode_packet(data, state, calculate_crc, time_interval, alpha, csv_writer, 
         state.samples_count += 1
         csv_writer.writerow([f"{state.samples_count}", f"{t:.6f}", f"{elapsed:.6f}",
                             f"{voltage:.6f}", f"{current:.6f}", f"{power:.6f}",
-                            f"{state.temp_ema:.3f}", f"{state.energy:.6f}"])
+                            f"{state.temp_ema:.3f}", f"{state.energy:.6f}",
+                            f"{monotonic + i * time_interval:.9f}"])
     
     return True
 
@@ -314,7 +316,7 @@ def run(args) -> int:
     
     with open(output_file, 'w', newline='') as csvfile:
         csv_writer = csv.writer(csvfile)
-        csv_writer.writerow(["sample", "timestamp", "elapsed", "voltage_V", "current_A", "power_W", "temp_C", "energy_Ws"])
+        csv_writer.writerow(["sample", "timestamp", "elapsed", "voltage_V", "current_A", "power_W", "temp_C", "energy_Ws", "monotonic_s"])
         
         if not request_data(is_fnb58_or_fnb48s, device):
             close_device_safely(device, args.verbose)

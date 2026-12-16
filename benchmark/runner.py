@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import random
 import re
 import select
 import shlex
@@ -20,6 +19,8 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+
+from observations import client_result, observe_trace, record_counts, traffic
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -50,7 +51,19 @@ def options():
     p.add_argument("--listen-host", help=argparse.SUPPRESS)
     p.add_argument("--listen-port", type=int, help=argparse.SUPPRESS)
     p.add_argument("--require-perf", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--gateway-wakeup", choices=["poll", "eventfd"],
+                   default=env.get("BENCH_GATEWAY_WAKEUP", "eventfd"))
     a = p.parse_args()
+    a.qos = int(env.get("BENCH_QOS", "0")) if a.protocol == "mqttsn" and a.role == "pub" else None
+    a.messages = int(env.get("BENCH_MESSAGES", "1"))
+    if not 1 <= a.messages <= 100000 or (a.side == "client" and a.messages > 1 and
+            (a.s or (a.protocol == "mqttsn" and a.role != "pub"))):
+        p.error("Reuse requires GET without Observe or MQTT-SN publish")
+    if a.qos not in (0, 1, None):
+        p.error("Publish QoS must be 0 or 1")
+    if a.gateway_wakeup not in ("poll", "eventfd"):
+        p.error("Invalid gateway wakeup")
+    env["BENCH_GATEWAY_WAKEUP"] = a.gateway_wakeup
     a.require_perf |= env.get("BENCH_REQUIRE_PERF") == "true"
     a.coap = a.protocol == "coap"
     a.pki = a.sec_mode == "pki"
@@ -96,6 +109,11 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def tracing(sha256):
+    marker = ROOT / ".deps/local/share/dtls-trace.sha256"
+    return marker.is_file() and marker.read_text().strip() == sha256
+
+
 def check_groups_build(prefix):
     marker = prefix / "share/woqs-groups.rev"
     library = prefix / "lib/libwolfssl.so"
@@ -117,6 +135,7 @@ def server_command(a, work):
             cmd += ["-k", a.psk]
         return cmd
 
+    env["BENCH_GATEWAY_BIND"] = socket.gethostbyname(a.host)
     gateway = ROOT / "paho-mqttsn-gateway/MQTTSNGateway"
     binary = gateway / ("bin-dtls" if a.pki else "bin-udp") / "MQTT-SNGateway"
     template = HERE / "mqttsn-gateway-config"
@@ -151,6 +170,14 @@ def stop(proc, sig=signal.SIGTERM, timeout=5):
             raise RuntimeError("Child did not shut down cleanly")
 
 
+def perf_control(controls, command):
+    ctl, ack = controls
+    os.write(ctl, (command + "\n").encode())
+    # perf versions can include the C string terminator in the FIFO reply.
+    if not select.select([ack], [], [], 5)[0] or os.read(ack, 64).rstrip(b"\r\n\0") != b"ack":
+        raise RuntimeError("Missing perf control acknowledgement")
+
+
 def serve(a, work):
     env.pop("COAP_WOLFSSL_GROUPS", None)
     env.pop("BENCH_GATEWAY_GROUPS", None)
@@ -165,9 +192,22 @@ def serve(a, work):
         perf = "perf"
     prefix = shlex.split(env.get("BENCH_SUDO_CMD", ""))
     cycles = work / "cycles.txt"
-    if shutil.which(perf) and sp.run(prefix + [perf, "stat", "-e", "cycles", "true"],
-                                    stdin=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
-        cmd = prefix + [perf, "stat", "-x", ";", "-o", cycles, "-e", "cycles", "--"] + cmd
+    controls = []
+    available = shutil.which(perf) and sp.run(
+        prefix + [perf, "stat", "-e", "cycles", "true"],
+        stdin=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+    if available and a.managed:
+        usage = sp.run([perf, "stat", "-h"], capture_output=True, text=True)
+        available = "--control" in usage.stderr + usage.stdout
+    if available:
+        flags = []
+        if a.managed:
+            # FIFOs also work when a configured privilege wrapper closes extra fds.
+            for name in ("control", "ack"):
+                os.mkfifo(work / name, 0o600)
+                controls.append(os.open(work / name, os.O_RDWR | os.O_NONBLOCK))
+            flags = ["--delay=-1", "--control=fifo:control,ack"]
+        cmd = prefix + [perf, "stat", *flags, "-x", ";", "-o", cycles, "-e", "cycles", "--"] + cmd
     elif a.require_perf:
         raise RuntimeError(f"CPU counters unavailable via {perf}")
     else:
@@ -183,13 +223,22 @@ def serve(a, work):
             proc.wait()
             return
         print("READY", flush=True)
-        while not select.select([sys.stdin], [], [], .5)[0]:
-            if proc.poll() is not None:
-                raise RuntimeError("Server exited during the run")
-        if proc.poll() is not None or not sys.stdin.readline():
-            raise RuntimeError("Controller disconnected")
+        marks = []
+        for command in ("enable", "disable", "stop"):
+            while not select.select([sys.stdin], [], [], .5)[0]:
+                if proc.poll() is not None:
+                    raise RuntimeError("Server exited during the run")
+            if proc.poll() is not None or sys.stdin.readline().strip() != command:
+                raise RuntimeError("Controller disconnected or sent invalid phase")
+            if command != "stop":
+                if controls:
+                    perf_control(controls, command)
+                marks.append(time.monotonic())
+                print(command, flush=True)
     finally:
-        stop(proc, signal.SIGINT, timeout=10)
+        for fd in controls:
+            os.close(fd)
+        stop(proc, signal.SIGINT, timeout=15)
     value = None
     if cycles.exists():
         for line in cycles.read_text().splitlines():
@@ -197,17 +246,19 @@ def serve(a, work):
                 value = int(line.split(";")[0])
     if not value and a.require_perf:
         raise RuntimeError("Missing performance counter")
-    print(json.dumps({"cycles": value, "machine": os.uname().machine,
+    sha256 = digest(ROOT / ".deps/local/lib/libwolfssl.so")
+    print(json.dumps({"cycles": value, "server_window_s": marks[1]-marks[0], "machine": os.uname().machine,
                       "binary": binary.name, "binary_sha256": digest(binary),
                       "groups_revision": GROUPS_REVISION if a.backend == "oqs-experimental" else None,
-                      "wolfssl_sha256": digest(ROOT / ".deps/local/lib/libwolfssl.so"),
+                      "wolfssl_sha256": sha256, "dtls_trace": tracing(sha256),
                       "adapter_sha256": digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None}))
 
 
 @contextlib.contextmanager
 def server(a, work):
     args = [f"./benchmark/{a.protocol}_benchmark_server.sh", "-sec-mode", a.sec_mode,
-            "-cert-config", a.cert_config, "-client-auth", a.client_auth, "-backend", a.backend, "--managed"]
+            "-cert-config", a.cert_config, "-client-auth", a.client_auth, "-backend", a.backend, "--managed",
+            "--gateway-wakeup", a.gateway_wakeup]
     if a.require_perf:
         args.append("--require-perf")
     if a.rasp:
@@ -224,8 +275,14 @@ def server(a, work):
         try:
             if not select.select([proc.stdout], [], [], 25)[0] or proc.stdout.readline().strip() != "READY":
                 raise RuntimeError(f"Server startup failed. See {log.name}")
-            yield result
-            output, _ = proc.communicate("STOP\n", timeout=16)
+            def phase(command):
+                before = time.monotonic()
+                print(command, file=proc.stdin, flush=True)
+                if not select.select([proc.stdout], [], [], 8)[0] or proc.stdout.readline().strip() != command:
+                    raise RuntimeError(f"Server failed to {command} counters. See {log.name}")
+                result[command + "_roundtrip_s"] = time.monotonic() - before
+            yield result, phase
+            output, _ = proc.communicate("stop\n", timeout=21)
             if proc.returncode:
                 raise RuntimeError(f"Server failed. See {log.name}")
             result.update(json.loads(output))
@@ -265,7 +322,7 @@ def capture(a, work):
 
 
 @contextlib.contextmanager
-def energy(work, backend):
+def energy(work, backend, window):
     if not backend:
         yield
         return
@@ -281,7 +338,13 @@ def energy(work, backend):
                 if proc.poll() is not None or time.monotonic() >= until:
                     raise RuntimeError(f"Energy startup failed. See {log.name}")
                 time.sleep(.025)
+            # Bracket both integration windows, including samples on either side.
+            guard = .15 if backend == "fnirsi" else 1.5
+            time.sleep(guard)
             yield
+            time.sleep(max(guard, float(env.get("BENCH_IDLE_SETTLE", "1"))))
+            window["idle_start_s"] = time.monotonic()
+            time.sleep(window["batch_s"] + guard)
             if proc.poll() is not None:
                 raise RuntimeError("Energy monitor stopped early")
             proc.send_signal(signal.SIGUSR1)
@@ -295,6 +358,8 @@ def client_command(a):
     if not a.coap:
         cmd = [ROOT / "pq-mqtt-sn-clients/build/bin" / ("sn-" + a.role),
                "-h", a.host, "-p", str(a.port)]
+        if a.role == "pub":
+            cmd += ["-q", str(a.qos)]
         return cmd + (["-t", "-A", a.ca] if a.pki else [])
     cmd = [ROOT / "libcoap/build/bin/coap-client", "-V", "6", "-w"]
     if a.pki:
@@ -316,21 +381,22 @@ def clients(a, work):
         scheme = "coap" if a.sec_mode == "nosec" else "coaps"
         url = f"{scheme}://{host}:{a.port}/{a.r}"
         if a.s and a.r == "example_data":
-            count = random.randint(max(1, a.s // 30), max(1, a.s // 10))
-            for i in range(1, count + 1):
-                updates.append((i + random.uniform(-.25, .25)) * a.s / (count + 1))
+            updates = observe_trace(env.get("BENCH_TRACE_SEED", "0"), a.s)
+            (work / "observe.json").write_text(json.dumps(updates, indent=2))
             put = cmd + ["-m", "put"]
         if a.confirm == "non":
             cmd.append("-N")
         cmd += ["-m", "get"] + (["-s", str(a.s)] if a.s else []) + [url]
-    cmd = ["timeout", "-k", "5s", timeout] + cmd
+    a.deadline = env.get("BENCH_DEADLINE") or timeout
+    cmd = ["timeout", "-k", "5s", a.deadline] + cmd
     # Distinct client IDs prevent concurrent MQTT-SN sessions ejecting each other.
     def command(index):
-        return cmd if a.coap else cmd + ["-i", f"bench-{os.getpid()}-{index}"]
+        args = [HERE / "client.sh", str(index)] + cmd
+        return args if a.coap else args + ["-i", f"bench-{os.getpid()}-{index}"]
 
     jobs = []
     excluded = set()
-    with (work / "client.log").open("w") as log:
+    with (work / "launcher.log").open("w") as log:
         def launch(args):
             proc = sp.Popen(args, stdout=log, stderr=log, start_new_session=True)
             jobs.append(proc)
@@ -339,11 +405,7 @@ def clients(a, work):
         try:
             start = time.monotonic()
             if a.parallelization == "parallel":
-                # GNU parallel normally appends {} to commands without a placeholder.
-                if a.coap:
-                    template = ["env", "BENCH_CLIENT={}"] + cmd
-                else:
-                    template = command("{}")
+                template = command("{}")
                 launch(["parallel", "--will-cite", "-q", "-j", str(a.n)] + template
                        + [":::"] + list(map(str, range(a.n))))
             else:
@@ -353,19 +415,22 @@ def clients(a, work):
                         if proc.wait():
                             raise RuntimeError(f"Client {i} failed. See {log.name}")
                         if i + 1 < a.n:
-                            time.sleep(float(env["TIMING_CLIENT_POLL"]))
-            for delay in updates:
-                time.sleep(max(0, start + delay - time.monotonic()))
+                            gap = float(env["TIMING_CLIENT_POLL"])
+                            if gap > 0:
+                                time.sleep(gap)
+            for update in updates:
+                time.sleep(max(0, start + update["offset_s"] - time.monotonic()))
+                update["actual_s"] = time.monotonic() - start
                 # Auxiliary PUTs have their own timing and source port.
                 family = socket.AF_INET6 if ":" in a.host else socket.AF_INET
                 with socket.socket(family, socket.SOCK_DGRAM) as sock:
                     sock.bind(("", 0))
                     port = sock.getsockname()[1]
                 excluded.add(port)
-                payload = f"Sensor reading: Temperature {random.uniform(20,30):.1f}°C, Time {int(time.time())}"
+                payload = update["payload"]
                 with (work / "put.log").open("a") as put_log:
                     if sp.run(put + ["-p", str(port), "-e", payload, url], timeout=30,
-                              stdout=put_log, stderr=put_log, env=dict(env, BENCH_DATA_DIR=str(work / "put"))).returncode:
+                              stdout=put_log, stderr=put_log, env=dict(env, BENCH_DATA_DIR=str(work / "put"), BENCH_MESSAGES="1")).returncode:
                         raise RuntimeError("Observer update failed")
             for job in jobs:
                 if job.wait():
@@ -373,27 +438,13 @@ def clients(a, work):
         finally:
             for job in jobs:
                 stop(job)
+    if updates:
+        (work / "observe.json").write_text(json.dumps(updates, indent=2))
     return excluded
 
 
 def network(path, port, excluded):
-    # Use integer frame lengths. The human-readable conv,udp table rounds kB
-    # and its first direction depends on who sent the first packet.
-    fields = sp.check_output(["tshark", "-n", "-r", path, "-T", "fields",
-                              "-e", "udp.srcport", "-e", "udp.dstport", "-e", "frame.len",
-                              "-E", "occurrence=f"], text=True)
-    flows = {}
-    for line in fields.splitlines():
-        src, dst, size = map(int, line.split("\t"))
-        if port not in (src, dst):
-            raise ValueError(f"Unexpected packet {line}")
-        client = src if dst == port else dst
-        if client in excluded:
-            continue
-        row = flows.setdefault(client, [0, 0, 0, 0])
-        offset = 0 if dst == port else 2
-        row[offset] += 1
-        row[offset + 1] += size
+    flows, _ = traffic(path, port, excluded)
     if not flows or any(not row[0] or not row[2] for row in flows.values()):
         raise RuntimeError("Missing or one-way traffic")
     return flows
@@ -420,18 +471,22 @@ def result_name(a, group):
     return stem + "_" + a.role
 
 
-def verify(a, work, group):
-    client = (work / "client.log").read_text(errors="replace")
+def verify(a, work, group, client=None, *, per_client=False):
+    if client is None:
+        client = (work / "client.log").read_text(errors="replace")
+    n = 1 if per_client else a.n
     matches = re.findall(r"Negotiated (\S+) group (\S+)", client)
     expected = re.sub(r"^P-(\d+)$", r"SECP\1R1", group)
     if a.sec_mode == "nosec":
         return None
-    if len(matches) != a.n or len(set(matches)) != 1 or matches[0][0] != "DTLSv1.3":
-        raise RuntimeError(f"Expected {a.n} consistent DTLS 1.3 negotiations, got {matches}")
+    if len(matches) != n or len(set(matches)) != 1 or matches[0][0] != "DTLSv1.3":
+        raise RuntimeError(f"Expected {n} consistent DTLS 1.3 negotiations, got {matches}")
     if a.pki and matches[0][1] != expected:
         raise RuntimeError(f"Requested {group}, negotiated {matches[0][1]}")
-    server_log = (work / "server.log").read_text(errors="replace")
-    endpoints = [("client", client), ("server", server_log)]
+    endpoints = [("client", client)]
+    if not per_client:
+        server_log = (work / "server.log").read_text(errors="replace")
+        endpoints.append(("server", server_log))
     if a.backend != "liboqs" and any("wolfssl-oqs-callback " in log for _, log in endpoints):
         raise RuntimeError(f"Unexpected ML-KEM callback in {a.backend} run")
     if a.backend == "native":
@@ -450,10 +505,13 @@ def verify(a, work, group):
         if not size:
             raise RuntimeError(f"No liboqs ML-KEM mapping for {group}")
         kem = f"ML-KEM-{size[1]}"
-    for log, operation in [(client, "keygen"), (client, "decaps"), (server_log, "encaps")]:
+    operations = [(client, "keygen"), (client, "decaps")]
+    if not per_client:
+        operations.append((server_log, "encaps"))
+    for log, operation in operations:
         observed = re.findall(rf"liboqs {operation} (\S+)", log)
-        if len(observed) < a.n or set(observed) != {kem}:
-            raise RuntimeError(f"Expected at least {a.n} liboqs {operation} operations "
+        if len(observed) < n or set(observed) != {kem}:
+            raise RuntimeError(f"Expected at least {n} liboqs {operation} operations "
                                f"using {kem}, saw {len(observed)} with {set(observed)}")
     if a.backend == "liboqs":
         for side, log in endpoints:
@@ -485,6 +543,8 @@ def run(a):
     work = Path(tempfile.mkdtemp(dir=attempts))
     if a.s and a.r == "example_data":
         (work / "put").mkdir()
+    for i in range(a.n):
+        (work / "clients" / str(i)).mkdir(parents=True)
     env["BENCH_DATA_DIR"] = str(work)
     monitor = None
     if env.get("MEASURE_ENERGY") == "true":
@@ -492,14 +552,85 @@ def run(a):
         if monitor not in ("fnirsi", "codecarbon"):
             raise ValueError("Choose fnirsi or codecarbon for -energy")
     print(f"Attempt files in {work}", flush=True)
-    with server(a, work) as metadata, capture(a, work) as path, energy(work, monitor):
+    window = {}
+    with server(a, work) as (metadata, phase), capture(a, work) as path, energy(work, monitor, window):
+        phase("enable")
+        window["start_epoch"] = time.time()
+        window["start_s"] = time.monotonic()
         excluded = clients(a, work)
-    negotiated = verify(a, work, group)
-    flows = network(path, a.port, excluded)
-    if len(flows) != a.n:
-        raise RuntimeError(f"Expected {a.n} UDP conversations, got {len(flows)}")
-    if env.get("BENCH_KEEP_PCAP") != "true":
-        path.unlink()
+        window["batch_s"] = time.monotonic() - window["start_s"]
+        window["stop_epoch"] = time.time()
+        phase("disable")
+    if abs(window["stop_epoch"]-window["start_epoch"]-window["batch_s"]) > .01:
+        raise RuntimeError("Capture clock changed during batch")
+    if not a.coap and f"Broker wakeup {a.gateway_wakeup}" not in (work / "server.log").read_text(errors="replace"):
+        raise RuntimeError("Missing gateway wakeup marker. Rebuild gateway")
+    metadata.update(group=group, backend=a.backend, energy=monitor, window=window,
+                    gateway_wakeup=None if a.coap else a.gateway_wakeup,
+                    host=a.host, messages=a.messages, qos=a.qos, deadline=a.deadline,
+                    callback_revision=WOQS_REVISION if a.backend == "liboqs" else None,
+                    client_sha256=digest(client_command(a)[0]),
+                    client_wolfssl_sha256=digest(ROOT / ".deps/local/lib/libwolfssl.so"),
+                    client_adapter_sha256=digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None,
+                    resource=a.r if a.coap else a.role, certificate=a.cert_config if a.pki else None,
+                    attempt=work.name, name=name)
+    if monitor:
+        from energy.windows import summarize
+        try:
+            window.update(summarize(work, monitor, window))
+        except ValueError as exc:
+            window["energy_error"] = str(exc)
+            print(f"Warning: energy omitted. {exc}", file=sys.stderr)
+    if metadata["dtls_trace"] != tracing(metadata["client_wolfssl_sha256"]):
+        raise RuntimeError("Client and server DTLS tracing must match")
+    trace = metadata["dtls_trace"] and a.sec_mode != "nosec"
+    if trace:
+        counts = record_counts((work / "server.log").read_text(errors="replace"))
+        metadata.update({"server_" + k: v for k, v in counts.items()})
+    raw, wire = traffic(path, a.port, excluded, a.sec_mode != "nosec", window)
+    flows, rows, logs = {}, [], []
+    negotiated = None
+    for i in range(a.n):
+        folder = work / "clients" / str(i)
+        log = (folder / "client.log").read_text(errors="replace")
+        logs.append(log)
+        row = client_result(folder, a.sec_mode != "nosec", a.messages)
+        if trace:
+            row.update(record_counts(log))
+            if row["success"] and not row["initial_records"]:
+                raise RuntimeError("Missing client DTLS record trace")
+        port = row["port"]
+        if port in flows:
+            raise ValueError(f"Reused port {port}, cannot attribute traffic")
+        if port is not None:
+            flows[port] = raw.get(port, [0]*4)
+            tx, tb, rx, rb = flows[port]
+            row.update(sent_frames=tx, received_frames=rx, frame_bytes=tb+rb, **wire.get(port, {}))
+        if row["success"]:
+            if not port or not tx or not rx:
+                raise RuntimeError(f"Missing traffic for successful client {i}")
+            negotiated = verify(a, work, group, log, per_client=True)
+        rows.append(row)
+    if raw.keys() - flows.keys():
+        raise ValueError("Unattributed UDP traffic in capture")
+    (work / "client.log").write_text("\n".join(logs))
+    metadata.update(clients=rows, negotiated=negotiated,
+                    flows=[v + [v[0]+v[2], v[1]+v[3]] for v in flows.values()])
+    completed = [log for log, row in zip(logs, rows) if row["success"]]
+    if completed:
+        verify(argparse.Namespace(**dict(vars(a), n=len(completed))), work, group, "\n".join(completed))
+    if trace:
+        if any(r["success"] for r in rows) and not metadata["server_initial_records"]:
+            raise RuntimeError("Missing server DTLS record trace")
+        for key in ("initial_records", "retransmitted_records"):
+            metadata["client_" + key] = sum(r[key] for r in rows)
+    ledger = dest / env.get("BENCH_OUTCOME", name + ".outcome.json")
+    ledger.write_text(json.dumps(metadata, indent=2) + "\n")
+    if not all(r["success"] for r in rows):
+        print(f"Partial or failed batch. Outcomes retained in {ledger}", file=sys.stderr)
+        sys.exit(2)
+    (work / "time_output.txt").write_text("".join(
+        (work / "clients" / str(i) / "time_output.txt").read_text() for i in range(a.n)))
     stats = work / (name + ".txt")
     with stats.open("w") as out:
         for port, (tx, tb, rx, rb) in flows.items():
@@ -512,22 +643,17 @@ def run(a):
         args += ["--cycles-file", work / "cycles.txt"]
     else:
         print("Warning: server cycles unavailable", file=sys.stderr)
-    if monitor:
+    if "gross_j" in window:
         args += ["--energy-file", work / "energy.csv"]
     sp.run(args, check=True)
-    metadata.update(group=group, negotiated=negotiated, backend=a.backend, energy=monitor,
-                    callback_revision=WOQS_REVISION if a.backend == "liboqs" else None,
-                    client_sha256=digest(client_command(a)[0]),
-                    client_wolfssl_sha256=digest(ROOT / ".deps/local/lib/libwolfssl.so"),
-                    client_adapter_sha256=digest(ROOT / ".deps/local/lib/bench_oqs.so") if a.backend == "liboqs" else None,
-                    resource=a.r if a.coap else a.role, certificate=a.cert_config if a.pki else None,
-                    attempt=work.name, flows=[v + [v[0]+v[2], v[1]+v[3]] for v in flows.values()])
     (dest / (name + ".json")).write_text(json.dumps(metadata, indent=2) + "\n")
-    if monitor:
+    if "gross_j" in window:
         (dest / "energy-data").mkdir(exist_ok=True)
         for suffix in [".csv", "_raw.csv"]:
             shutil.copyfile(work / ("energy" + suffix), dest / "energy-data" / ("energy" + name[3:] + suffix))
     (work / "result.csv").replace(dest / (name + ".csv"))
+    if env.get("BENCH_KEEP_PCAP") != "true":
+        path.unlink()
     print(f"Saved {name}.csv")
 
 

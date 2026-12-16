@@ -9,11 +9,12 @@ Use `-report` with the benchmark suite, or regenerate a session report from the 
 
 Replace `SESSION_ID` with the folder name. The report uses a headless Matplotlib backend. It writes `plots/<protocol>/<session>` and `aggregated/<protocol>/<session>` beside the raw data tree. Use `--output PATH` to change the report destination.
 
+- Read [measurement boundaries](../benchmark/METHODOLOGY.md). New sessions include `reliability.csv` for first attempts and energy per completed operation, `clients.csv` for client outcomes and `batches.csv` for timing windows. The historical plots and summary use only complete batches.
 - Start with `README.md` for the session settings, retry count, observed differences and plots. Profiles rank median client duration within each scenario and show the 95th percentile, traffic, energy and cycles where available.
 - With at least two groups and two certificate types, paired heatmaps show median time and mean traffic. Read across a row to compare certificates while holding the group fixed.
 - `summary.csv` includes directional traffic, mean and median workflow time, p95 with at least 20 clients across runs, and a 95% Student t interval on iteration means with at least three runs. Interpret that interval only when repetitions are independent.
 - Differences are absolute changes within the same scenario and resource. `vs_nosec` uses plain UDP. `vs_EC_P256` holds the group fixed and `vs_X25519` holds the certificate fixed. A missing comparison or measurement stays blank.
-- Frame lengths include captured headers and retransmissions. Energy is in mWh per batch and cycles cover one server or gateway process lifetime. Neither is a per-client measurement. Keep CodeCarbon estimates separate from metered Pi runs.
+- Frame lengths include captured headers and retransmissions. Energy is in mWh per batch and cycles bracket the client batch on the server or gateway. Older sessions counted the entire process lifetime. Neither is a per-client measurement. Keep CodeCarbon estimates separate from metered Pi runs.
 
 The following reference describes the older plotting and comparison tools for historical datasets. Use `report.py` for new sessions.
 

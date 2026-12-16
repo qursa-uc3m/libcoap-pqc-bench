@@ -62,7 +62,7 @@ trap cleanup EXIT
 printf 'listener 31883 127.0.0.1\nallow_anonymous true\n' > broker.conf
 mosquitto -c broker.conf -v >broker.log 2>&1 &
 pids+=("$!")
-"$coap/coap-server" -A ::1 -p 32683 -c "$cert" -j "$key" -n >server.log 2>&1 &
+"$coap/coap-server" -A 127.0.0.1 -p 32683 -c "$cert" -j "$key" -n >server.log 2>&1 &
 pids+=("$!")
 sed -e 's/^BrokerPortNo=.*/BrokerPortNo=31883/' \
     -e 's/^GatewayPortNo=.*/GatewayPortNo=31000/' \
@@ -70,7 +70,7 @@ sed -e 's/^BrokerPortNo=.*/BrokerPortNo=31883/' \
     -e "s|^DtlsCertsKey=.*|DtlsCertsKey=$cert|" \
     -e "s|^DtlsPrivKey=.*|DtlsPrivKey=$key|" \
     "$root/benchmark/mqttsn-gateway-config/gateway.conf" > gateway.conf
-"$gateway" -f "$PWD/gateway.conf" >gateway.log 2>&1 &
+BENCH_GATEWAY_BIND=127.0.0.1 "$gateway" -f "$PWD/gateway.conf" >gateway.log 2>&1 &
 gateway_pid=$!
 pids+=("$gateway_pid")
 sleep 1
@@ -82,7 +82,7 @@ for group in "${groups[@]}"; do
     expected=$group
     if [[ $group == P-* ]]; then expected="SECP${group#P-}R1"; fi
     COAP_WOLFSSL_GROUPS="$group" timeout 10 "$coap/coap-client" -v 7 -V 7 \
-        -B 6 -w -C "$ca" 'coaps://[::1]:32684/time' >coap.log 2>&1
+        -B 6 -w -C "$ca" 'coaps://127.0.0.1:32684/time' >coap.log 2>&1
     grep -Fq 'c:2.05' coap.log
     MQTT_WOLFSSL_GROUPS="$group" timeout 10 "$clients/sn-pub" \
         -h 127.0.0.1 -p 31000 -t -A "$ca" >mqtt.log 2>&1

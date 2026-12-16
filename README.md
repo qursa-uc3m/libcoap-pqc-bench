@@ -9,6 +9,8 @@ Measure the time, traffic, server CPU cycles and energy required for CoAP and MQ
 
 Both protocols share a local wolfSSL installation. PKI defaults to **native ML-KEM-768 and ML-DSA-65**. To compare KEM families, use the [experimental DTLS build](#experimental-dtls-groups) for HQC and FrodoKEM. The optional ML-KEM callback provides a separate implementation comparison.
 
+See the [experimental design and measurement boundaries](benchmark/METHODOLOGY.md) for the four network profiles, gateway control, reproducible blocks, handshake instrumentation and energy per operation. When upgrading, rebuild libcoap, wolfMQTT, the gateway and the MQTT-SN clients together.
+
 ## Quick start on Linux
 
 Run these commands from the repository root. The controller needs Python 3.10+ and permission to capture on the selected interface with `dumpcap`. Use the distribution's Wireshark setup for non-root capture and check `dumpcap -D` before running. GNU parallel is only needed for `-parallelization parallel` and the pipeline test.
@@ -61,7 +63,7 @@ BENCH_KEM_BACKEND=liboqs ./scripts/test_local_dependencies.sh
 ./scripts/test_pipeline.sh
 ```
 
-The dependency checks exercise CoAP and MQTT-SN without packet capture. They accept a certificate name as an argument. The pipeline test also exercises packet capture, concurrent clients, retries on failure, aggregation and plotting. Find its results under `.deps/pipeline-test/plots`.
+The dependency checks exercise CoAP and MQTT-SN without packet capture. They accept a certificate name as an argument. The pipeline test also exercises packet capture, concurrent clients, first-attempt outcomes, aggregation and plotting. Find its results under `.deps/pipeline-test/plots`.
 
 ### Run and analyze
 
@@ -99,8 +101,8 @@ For new test credentials, run `./certs/generate_certs.sh --rasp` on the controll
 ```
 
 - **Energy** is opt-in. `-energy` uses CodeCarbon locally for development. `-rasp -energy` uses the [FNIRSI meter](benchmark/energy/README.md) attached to the controller and measuring Pi power. Keep these sources separate.
-- **Cycles** come from `perf stat` on the CoAP server or gateway process, including startup and shutdown. The separate broker is excluded. Configure `PERF_CMD` locally or `PERF_CMD_RPI` on the Pi. The latter defaults to `perf_5.10` with a fallback to `perf`. Missing counters are blank. Use `BENCH_REQUIRE_PERF=true` to require them.
-- **Network** conditions can be configured through the [network emulation VM](network_emulation/README.md). `-network` only labels the run.
+- **Cycles** come from `perf stat` on the CoAP server or gateway process, during the client batch using acknowledged enable and disable commands. Startup, shutdown and the separate broker are excluded. Configure `PERF_CMD` locally or `PERF_CMD_RPI` on the Pi. The latter defaults to `perf_5.10` with a fallback to `perf`. Missing counters are blank. Use `BENCH_REQUIRE_PERF=true` to require them.
+- **Network** conditions can be configured through the [network emulation VM](network_emulation/README.md). The suite checks the four named profiles before and after each block. Custom labels are descriptive.
 
 ## Algorithms and backends
 
@@ -115,7 +117,7 @@ For new test credentials, run `./certs/generate_certs.sh --rasp` on the controll
 | Classical certificates | `RSA_2048`, `EC_P256`, `EC_ED25519` |
 | Post-quantum certificates | `ML_DSA_44`, `ML_DSA_65`, `ML_DSA_87`, `FALCON_LEVEL1`, `FALCON_LEVEL5` |
 
-`-groups all` selects 16 groups with `native`, six ML-KEM groups with `liboqs`, or four private-use groups with `oqs-experimental`. `-signatures all` selects all eight certificates. The sweep applies to PKI. NoSec and PSK controls run once per scenario and iteration. PSK uses the wolfSSL default group, which can be hybrid. Check the recorded negotiation before interpreting it as a baseline.
+`-groups all` selects 16 groups with `native`, six ML-KEM groups with `liboqs`, or four private-use groups with `oqs-experimental`. `-signatures all` selects all eight certificates. Use `-backend mixed` to interleave native and private-use groups on the experimental build. The sweep applies to PKI. NoSec and PSK controls run once per scenario and iteration. PSK uses the wolfSSL default group, which can be hybrid. Check the recorded negotiation before interpreting it as a baseline.
 
 ### Experimental DTLS groups
 

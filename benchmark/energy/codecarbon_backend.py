@@ -128,7 +128,7 @@ def run_measurement(duration: float, output_file: str,
     try:
         with open(raw_output_file, 'w', newline='') as csvfile:
             csv_writer = csv.writer(csvfile)
-            csv_writer.writerow(["sample", "timestamp", "elapsed", "energy_kwh_cumulative", "emissions_kg_cumulative"])
+            csv_writer.writerow(["sample", "timestamp", "elapsed", "energy_kwh_cumulative", "emissions_kg_cumulative", "monotonic_s"])
             
             tracker.start()
             state.start_time = time.time()
@@ -188,7 +188,7 @@ def run_measurement(duration: float, output_file: str,
                     
                     state.samples_count += 1
                     csv_writer.writerow([state.samples_count, f"{current_time:.6f}", f"{elapsed:.6f}",
-                                        f"{state.energy_kwh:.9f}", f"{state.emissions_kg:.9f}"])
+                                        f"{state.energy_kwh:.9f}", f"{state.emissions_kg:.9f}", time.monotonic()])
                     last_sample_time = current_time
                     csvfile.flush()
                 
@@ -202,7 +202,7 @@ def run_measurement(duration: float, output_file: str,
             state.end_time = time.time()
             state.samples_count += 1
             csv_writer.writerow([state.samples_count, state.end_time, state.duration,
-                                 state.energy_kwh, state.emissions_kg])
+                                 state.energy_kwh, state.emissions_kg, time.monotonic()])
     except Exception:
         tracker.stop()
         raise

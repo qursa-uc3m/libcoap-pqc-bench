@@ -2,6 +2,8 @@
 
 This guide provides instructions for setting up and using network emulation capabilities to test CoAP with Post-Quantum Cryptography (PQC) under various network conditions.
 
+The [original four scenarios](scenarios.md) were contributed by dasobral in [ce466c2](https://github.com/qursa-uc3m/libcoap-pqc-bench/commit/ce466c2fcb57d53f45ba256ff9f4d62197dfdf7d). The shared [profile definitions](profiles.py) preserve their parameters. Both protocols use these profiles. The [methodology](../benchmark/METHODOLOGY.md) explains how to distinguish network profiles from application workloads. Use `./network_emulation/net_config.sh --local snapshot` for a read-only check.
+
 ## Table of Contents
 - [Overview](#overview)
 - [Quick Start](#quick-start)

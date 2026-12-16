@@ -76,17 +76,19 @@ For an FNB58, identification prints `Found FNB58 USB power meter`. Identificatio
 
 ## 5. Measure a benchmark
 
-Complete the [Raspberry Pi setup](../../README.md#raspberry-pi) first. Stop any standalone monitor before starting the suite. This example runs three batches of five sequential CoAP clients.
+Complete the [Raspberry Pi setup](../../README.md#raspberry-pi) first. Stop any standalone monitor before starting the suite. This example runs three batches of 100 sequential CoAP clients. Adjust the batch size after a pilot.
 
 ```bash
-./benchmark/run_benchmarks.sh -protocol coap -rasp -energy -n 5 \
+./benchmark/run_benchmarks.sh -protocol coap -rasp -energy -n 100 \
   -security pki -scenarios A -groups ML_KEM_768 -signatures ML_DSA_65 \
   -iterations 3 -report -y
 ```
 
-The same flags work with `-protocol mqttsn -scenarios pub,sub` and a running broker. The controller waits for the first valid packet before starting clients and signals the monitor to stop after the last client exits. The measurement includes sampling overhead, scheduling and pauses between clients. For short exchanges, use a sufficiently long batch and keep the client count and scheduling fixed across comparisons.
+The same flags work with `-protocol mqttsn -scenarios pub -qos 1` and a running broker. The controller starts a continuous trace before launching clients. It records the active window on its monotonic clock, waits for settling and acquires an equally long idle reference with the server running. The default settling gap is at least one second. Increase `BENCH_IDLE_SETTLE` if residual traffic or thermal recovery warrants it.
 
-Find the raw samples and summary under `benchmark/data/raw/<protocol>/<session>/iter_<N>/energy-data/`. The suite merges the summary automatically. Inspect `attempts/<run>/<attempt>/energy.log` in the same iteration for startup failures or sample counts. The [report](../../libcoap-plots/README.md) expresses energy in **mWh per batch**. Use repeated batches to assess variation between runs.
+The [window integrator](windows.py) clips observed intervals to each window. FNIRSI sample times are reconstructed from receipt time and the assumed 100 Hz cadence. CodeCarbon uses differences of cumulative estimates. The suite withholds energy for active windows below one second for FNIRSI or ten seconds for CodeCarbon, missing coverage, nonmonotonic samples or gaps exceeding three nominal intervals. These are quality gates. Use substantially longer batches and inspect traces before publication.
+
+Raw traces and acquisition logs stay in `iter_<N>/attempts/<run>/<attempt>/`. The active summary and raw trace for valid complete runs also appear in `energy-data/`. In the report, `batches.csv` gives gross, idle and incremental joules. Inspect `energy_error` if present. `reliability.csv` divides summed gross and incremental energy by completed operations, including the cost of failed attempts. Zero successes or missing energy leave this ratio blank. Use repeated independent batches to assess uncertainty. Keep standalone acquisition totals separate from active batch energy.
 
 ## Standalone options and troubleshooting
 

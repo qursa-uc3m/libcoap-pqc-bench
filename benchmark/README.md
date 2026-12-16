@@ -2,6 +2,8 @@
 
 Run commands from the repository root after completing the [local build and certificate setup](../README.md#quick-start-on-linux). For a remote server, follow the [Raspberry Pi setup](../README.md#raspberry-pi) and add `-rasp`. The wrapper uses `.bench-env/bin/python` when available.
 
+Read the [measurement definitions and paper design](METHODOLOGY.md) before comparing configurations. Rebuild the instrumented clients and libraries after upgrading.
+
 ## Select the workload
 
 | Protocol | Scenario | Client workflow |
@@ -14,7 +16,7 @@ Run commands from the repository root after completing the [local build and cert
 
 A and C both start new sessions. Use these for short exchanges. Scenario B includes application delay or the observation window. For `example_data` Observe, auxiliary PUTs trigger updates and are excluded from client timing and conversation counts. The server still processes those requests.
 
-Each MQTT-SN role includes setup and disconnect. The publisher retains the existing 1 ms pause before closing the socket. The runner starts and stops the gateway per run. Start the MQTT broker separately on the gateway host. Override `MQTTSN_BROKER_HOST` or `MQTTSN_BROKER_PORT` on that host if needed.
+Each MQTT-SN role includes setup and disconnect. The QoS 0 publisher retains the existing 1 ms pause before closing the socket. The runner starts and stops the gateway per run. Start the MQTT broker separately on the gateway host. Override `MQTTSN_BROKER_HOST` or `MQTTSN_BROKER_PORT` on that host if needed.
 
 ```bash
 # Compare key exchanges and certificate types with NoSec as a control
@@ -52,16 +54,22 @@ Use `./benchmark/run_benchmarks.sh --help` for the full list and [supported algo
 | `-scenarios` | Defaults to `A,B,C` or `pub,sub` |
 | `-resources` | CoAP defaults to `time,async`. Select `example_data` explicitly. Use `async?N` or `-async-delay N` for delayed responses. |
 | `-s N` | Observe for N seconds on `time` or `example_data` |
-| `-backend` | For PKI, use `native` for the wolfSSL baseline, [`oqs-experimental`](../README.md#experimental-dtls-groups) for HQC/FrodoKEM, or `liboqs` for the optional ML-KEM callback on both endpoints. |
+| `-backend` | Use `mixed` for native and experimental groups within the same randomized block. For PKI, use `native` for the wolfSSL baseline, [`oqs-experimental`](../README.md#experimental-dtls-groups) for HQC/FrodoKEM, or `liboqs` for the optional ML-KEM callback on both endpoints. |
 | `-groups` and `-signatures` | Comma-separated lists or `all`. Defaults are `ML_KEM_768` (`HQC_1` for `oqs-experimental`) and `ML_DSA_65`. PKI runs every selected combination. |
 | `-client-auth yes` | CoAP PKI client authentication with the test credential |
 | `-parallelization` | Sequential by default. `background` starts concurrent processes. `parallel` uses GNU parallel. Observe defaults to background. |
+| `-seed N` | Reproduce block order and Observe workload. Default 1. Network randomness is separate. |
+| `-messages N` | GETs or MQTT-SN publications per session. Default 1. |
+| `-qos 1` | Wait for an accepted MQTT-SN PUBACK. Default QoS 0 counts local submissions. |
+| `-deadline SECONDS` | Set a client process timeout, including all messages in the session. |
+| `-attempts N` | Maximum attempts per batch, including the first. Default 1. |
+| `-gateway-wakeup MODE` | Linux eventfd by default. Use `poll` for the original scheduling control. |
 | `-iterations N` | Repeat the complete selection N times. The default is one. |
 | `-rasp` | Run the server or gateway over SSH |
 | `-energy` | Enable CodeCarbon locally or the FNIRSI meter with `-rasp` |
-| `-network NAME` | Set a label only. Otherwise the suite attempts detection and records `unknown` on failure. |
+| `-network NAME` | Check a named profile or supply a custom label. Without a label the suite attempts detection. |
 | `-pause N` | Seconds between runs, with an extra pause for async or failed runs |
-| `-report` | Aggregate results and generate plots after a successful session |
+| `-report` | Report all attempts and plot complete batches |
 | `-v` and `-y` | Print individual logs and skip the confirmation prompt, respectively |
 
 To test [emulated networks](../network_emulation/README.md), configure the VM before launching the benchmark. Confirm the network settings with `./network_emulation/net_config.sh --remote show`. Keep the network constant within a session.
@@ -75,6 +83,9 @@ raw/<protocol>/<session>/
   session_metadata.txt     configuration, dependency revisions and completion status
   attempts.csv             exit status of every attempt, including retries
   iter_1/
+    order.csv              semicolon-separated run order for this block
+    network-*.txt          qdisc and link snapshots
+    outcome_*.json         batch windows and individual client records
     udp*.csv               client times and summary statistics
     udp*.json              negotiated group, backend, hashes and per-client traffic counts
     run_*.log              controller logs
@@ -85,7 +96,7 @@ plots/<protocol>/<session>/         README.md, summary.csv, PNG and PDF figures
 sessions.txt                        session index
 ```
 
-Session IDs combine the server location, protocol, month and day, network label and six random characters. The runner checks DTLS negotiations, successful client timings and bidirectional UDP conversations before accepting a result. It retries a failed run once. A failed session exits with a nonzero status and skips automatic reporting.
+Session IDs combine the server location, protocol, month and day, network label and six random characters. The runner checks DTLS negotiations, successful client timings and bidirectional UDP conversations before accepting a result. The default is one attempt. A failed session still generates the requested report before returning nonzero. Read `reliability.csv`, `clients.csv` and `batches.csv` alongside the complete-batch plots.
 
 To rebuild the [report](../libcoap-plots/README.md) or generate the aggregates alone, substitute the ID printed by the suite. Change `coap` to `mqttsn` for MQTT-SN.
 

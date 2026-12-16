@@ -9,7 +9,11 @@ This directory contains configuration templates for the MQTT-SN gateway used in 
 | `gateway.conf` | Main gateway configuration with dynamic certificate placeholders |
 | `clients.conf` | Client configuration template |
 | `fragmented-hello.patch` | Route each peer's DTLS handshake on its own connected socket |
+| `broker-wakeup.patch` | Signal broker socket changes to the Linux receiver with eventfd. Use `-gateway-wakeup poll` for the scheduling control. |
+| `listener.patch` | Keep new IPv4 peers on the listener during per-client socket setup. |
 | `experimental-groups.patch` | Allow the runner to select private-use groups for a single gateway process |
+
+See the [gateway control rationale](../METHODOLOGY.md#gateway-scheduling-control) for scheduling and receive-path assumptions.
 
 ## DTLS and concurrent clients
 

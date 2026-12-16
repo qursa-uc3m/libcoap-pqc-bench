@@ -157,61 +157,26 @@ show_current() {
     echo -e "\n${CYAN}Mode: ${mode_str} | Interface: ${iface}${NC}"
     echo "$result"
     
-    # Detect which scenario is active
-    if echo "$result" | grep -q "netem"; then
-        echo -e "\n${YELLOW}Network emulation is active:${NC}"
-        
-        # Extract parameters
-        local delay=$(echo "$result" | grep -oP 'delay \K[0-9.]+ms' | head -1 || echo "N/A")
-        local loss=$(echo "$result" | grep -oP 'loss \K[0-9.]+%' | head -1 || echo "N/A")
-        local rate=$(echo "$result" | grep -oP 'rate \K[0-9.]+[KMG]?bit' | head -1 || echo "N/A")
-        
-        echo "  Delay: $delay"
-        echo "  Loss: $loss"
-        echo "  Rate: $rate"
-        
-        # Try to identify the scenario
-        if [[ "$delay" == "20"* ]] && [[ "$loss" == "1"* ]]; then
-            echo -e "  ${GREEN}Scenario: Smart Factory${NC}"
-        elif [[ "$delay" == "5"* ]] && [[ "$loss" == "0.1"* ]]; then
-            echo -e "  ${GREEN}Scenario: Smart Home${NC}"
-        elif [[ "$delay" == "50"* ]] && [[ "$loss" == "2"* ]]; then
-            echo -e "  ${GREEN}Scenario: Public Transport${NC}"
-        else
-            echo -e "  ${YELLOW}Scenario: Custom/Unknown${NC}"
-        fi
+    echo "Scenario: $(python3 "$SCRIPT_DIR/profiles.py" <<< "$result")"
+}
+
+# Read only. Preserve qdisc statistics and link MTU for each experiment block.
+snapshot() {
+    local iface
+    iface=$(get_interface)
+    [[ $iface =~ ^[[:alnum:]_.:-]+$ ]] || return 1
+    if [[ $USE_LOCAL == true ]]; then
+        tc -s qdisc show dev "$iface" && ip -o link show dev "$iface"
     else
-        echo -e "\n${GREEN}No network emulation active (Fiducial/Baseline)${NC}"
+        ssh -o BatchMode=yes -o ConnectTimeout=5 "${VM_USER}@${VM_HOST}" \
+            "tc -s qdisc show dev $iface && ip -o link show dev $iface"
     fi
 }
 
-# Function to get current scenario name (for scripting/automation)
-# Returns: fiducial, smart-factory, smart-home, public-transport, or unknown
 get_current_scenario() {
-    local iface=$(get_interface)
     local result
-    if [[ $USE_LOCAL == true ]]; then
-        result=$(tc qdisc show dev "$iface") || { echo unknown; return; }
-    else
-        result=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "${VM_USER}@${VM_HOST}" "tc qdisc show dev ${iface}") || { echo unknown; return; }
-    fi
-
-    if echo "$result" | grep -q "netem"; then
-        local delay=$(echo "$result" | grep -oP 'delay \K[0-9.]+' | head -1)
-        local loss=$(echo "$result" | grep -oP 'loss \K[0-9.]+' | head -1)
-        
-        if [[ "$delay" == "20"* ]] && [[ "$loss" == "1"* ]]; then
-            echo "smart-factory"
-        elif [[ "$delay" == "5"* ]] && [[ "$loss" == "0.1"* ]]; then
-            echo "smart-home"
-        elif [[ "$delay" == "50"* ]] && [[ "$loss" == "2"* ]]; then
-            echo "public-transport"
-        else
-            echo "unknown"
-        fi
-    else
-        echo "fiducial"
-    fi
+    result=$(snapshot) || { echo unknown; return; }
+    python3 "$SCRIPT_DIR/profiles.py" <<< "$result"
 }
 
 # Function to reset to original configuration
@@ -247,45 +212,12 @@ apply_scenario() {
             reset_config
             ;;
             
-        "smart-factory")
-            log "INFO" "Applying Smart Factory scenario..."
-            exec_cmd "tc qdisc del dev ${iface} root" 2>/dev/null
-            
-            local cmd="tc qdisc add dev ${iface} root netem delay 20ms 5ms distribution normal loss 1% rate 50Mbit"
-            if exec_cmd "$cmd"; then
-                log "SUCCESS" "Smart Factory scenario applied"
-            else
-                log "ERROR" "Failed to apply Smart Factory scenario"
-                return 1
-            fi
+        smart-factory|smart-home|public-transport)
+            local params
+            params=$(python3 "$SCRIPT_DIR/profiles.py" "$scenario") || return 1
+            exec_cmd "tc qdisc replace dev ${iface} root netem $params" || return 1
+            log "SUCCESS" "Applied $scenario"
             ;;
-            
-        "smart-home")
-            log "INFO" "Applying Smart Home scenario..."
-            exec_cmd "tc qdisc del dev ${iface} root" 2>/dev/null
-            
-            local cmd="tc qdisc add dev ${iface} root netem delay 5ms 1ms distribution normal loss 0.1% rate 10Mbit"
-            if exec_cmd "$cmd"; then
-                log "SUCCESS" "Smart Home scenario applied"
-            else
-                log "ERROR" "Failed to apply Smart Home scenario"
-                return 1
-            fi
-            ;;
-            
-        "public-transport")
-            log "INFO" "Applying Public Transport scenario..."
-            exec_cmd "tc qdisc del dev ${iface} root" 2>/dev/null
-            
-            local cmd="tc qdisc add dev ${iface} root netem delay 50ms 10ms distribution normal loss 2.0% rate 5Mbit"
-            if exec_cmd "$cmd"; then
-                log "SUCCESS" "Public Transport scenario applied"
-            else
-                log "ERROR" "Failed to apply Public Transport scenario"
-                return 1
-            fi
-            ;;
-            
         *)
             log "ERROR" "Unknown scenario: $scenario"
             echo "Available scenarios: fiducial, smart-factory, smart-home, public-transport"
@@ -335,7 +267,7 @@ while [[ $# -gt 0 ]]; do
             usage
             exit 0
             ;;
-        show|test|reset|get-current)
+        show|test|reset|get-current|snapshot)
             COMMAND="$1"
             shift
             ;;
@@ -377,6 +309,7 @@ case "$COMMAND" in
         fi
         ;;
     
+    snapshot) snapshot || exit 1 ;;
     "get-current")
         # Silent mode - just output the scenario name for scripting
         get_current_scenario
@@ -396,7 +329,7 @@ case "$COMMAND" in
         fi
         
         if test_connection; then
-            apply_scenario "$SCENARIO"
+            apply_scenario "$SCENARIO" || exit 1
         fi
         ;;
         

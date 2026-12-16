@@ -13,6 +13,7 @@ from scipy.stats import t
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "benchmark"))
+from outcomes import write_outcomes
 from results import aggregate, parse_name, read_runs
 
 INK, MUTED, TEAL, BLUE, ORANGE = "#162d42", "#526779", "#007f75", "#375aa5", "#c65624"
@@ -128,27 +129,33 @@ def report(session, output=None):
     metadata = dict(line.split(": ", 1) for line in (session / "session_metadata.txt").read_text().splitlines()
                     if ": " in line)
     count = int(metadata["Iterations"])
-    if "End Time" not in metadata or int(metadata.get("Failed runs", 0)):
+    if "End Time" not in metadata:
         raise ValueError("Incomplete session. Inspect attempts.csv and the individual run logs.")
     protocol = metadata["Protocol"]
     data = session.parent.parent.parent if session.parent.name == protocol else session.parent.parent
     out = output or data / "plots" / protocol / session.name
     agg = data / "aggregated" / protocol / session.name
     folders = [session / f"iter_{i+1}" for i in range(count)]
-    names = {p.name for p in folders[0].glob("udp*.csv")}
-    if not names or any({p.name for p in folder.glob("udp*.csv")} != names for folder in folders):
-        raise ValueError("Missing or inconsistent results across iterations")
+    names = {p.name for folder in folders for p in folder.glob("udp*.csv")}
     retries = None
-    if (session / "attempts.csv").exists():
-        attempts = pd.read_csv(session / "attempts.csv", sep=";")
-        retries = int(attempts.exit_status.ne(0).sum())
-        if len(attempts) - retries != len(names)*count:
-            raise ValueError("Number of successful runs does not match the CSVs")
+    reliability = None
     out.mkdir(exist_ok=True, parents=True)
     agg.mkdir(exist_ok=True, parents=True)
+    if (session / "attempts.csv").exists():
+        attempts = pd.read_csv(session / "attempts.csv", sep=";", keep_default_na=False)
+        retries = int(attempts.attempt.gt(1).sum())
+        if "outcome" in attempts:
+            reliability = write_outcomes(session, attempts, int(metadata["Number of Clients"]), out)
+        for i, folder in enumerate(folders, 1):
+            successes = (attempts.iteration.eq(i) & attempts.exit_status.eq(0)).sum()
+            if successes != len(list(folder.glob("udp*.csv"))):
+                raise ValueError(f"Successful run count does not match CSVs in {folder}")
+    if reliability is None and (not names or any(
+            {p.name for p in folder.glob("udp*.csv")} != names for folder in folders)):
+        raise ValueError("Missing or inconsistent results across iterations")
     records = []
     for name in sorted(names):
-        paths = [folder / name for folder in folders]
+        paths = [folder / name for folder in folders if (folder / name).is_file()]
         runs = read_runs(paths)
         records.append(summarize(paths, runs))
         aggregate(paths, agg / name, runs)
@@ -162,31 +169,54 @@ def report(session, output=None):
         context += "  ·  " + metadata.get("Energy source", "energy source unknown")
     status = "Retry history unavailable."
     if retries is not None:
-        status = f"Retried {retries} failed attempt(s)." if retries else "Every run succeeded on the first attempt."
+        status = f"Additional attempts {retries}. Failed batches {metadata.get('Failed runs', 'unknown')}."
     text = [f"# {label} benchmark", "", context, "", status,
-            "Only completed runs contribute to the metrics.", "",
+            "Workflow plots and summary.csv condition on complete batches.", "",
             "Times cover the client workflow. Traffic is the mean captured frame volume per client.",
-            "Energy and CPU cycles cover whole runs. Missing measurements are blank.",
+            ("Energy covers the client batch. Server cycles bracket it with acknowledged control messages."
+             if reliability is not None else "Energy and CPU cycles cover whole runs."),
             "The 95% t intervals use iteration means and require at least three independent runs.",
             "The 95th percentile requires at least 20 client durations.", ""]
     if metadata.get("Energy source") == "codecarbon" and metadata["Energy Measurement"] == "true":
         text += ["CodeCarbon estimates local machine energy. Short runs include sampling overhead.", ""]
     if protocol == "mqttsn":
-        text += ["The publisher includes the 1 ms pause before socket close.", ""]
+        text += ["The QoS 0 publisher includes a 1 ms drain interval before socket close.", ""]
     if metadata.get("PKI KEM backend") == "liboqs":
         text += ["liboqs handles the ML-KEM operations. Times include key conversion. "
                  "Signatures and any hybrid elliptic-curve operations use wolfSSL.", ""]
     elif metadata.get("PKI KEM backend") == "oqs-experimental":
         text += ["Experimental private-use DTLS groups use liboqs directly for key exchange "
                  "and wolfSSL for authentication.", ""]
-    sections = summary.groupby(["scenario", "resource"])
+    if reliability is not None:
+        text += ["## Reliability and protocol phases", "",
+                 "[First-attempt outcomes and energy](reliability.csv) · [Clients](clients.csv) · [Batches](batches.csv)", "",
+                 "Handshake rates use clients that entered DTLS. Phase medians use observed completions.",
+                 "Repeated fragments cover identical visible ClientHello and ServerHello fragments only.",
+                 "Energy per operation includes all observed attempts. Missing or short windows leave it blank.",
+                 "Unobserved attempts are infrastructure failures and excluded from protocol rates.", "",
+                 f"Messages per session {metadata['Messages per session']}. Seed {metadata['Seed']}.", ""]
+        text += ["| Workload | Group / mode | Certificate | Client success | DTLS success | DTLS median (ms) | Unobserved attempts |",
+                 "|---|---|---|---:|---:|---:|---:|"]
+        for r in reliability.itertuples():
+            handshakes = f"{r.handshake_successes}/{r.handshake_attempts}" if r.handshake_attempts else "—"
+            duration = f"{r.median_handshake_ms:.3f}" if pd.notna(r.median_handshake_ms) else "—"
+            text.append(f"| {r.resource} {r.confirm} | {r.group or r.mode} | {r.cert or '—'} | "
+                        f"{r.first_successes}/{r.first_clients} | {handshakes} | {duration} | {r.unobserved_attempts} |")
+        text += ["", "Entries in this table use first attempts. Counts of unobserved attempts include retries.", ""]
+        if reliability.first_client_retransmitted_records.notna().any():
+            text += ["**Diagnostic build.** DTLS record tracing was enabled. See batches.csv for sender counts. "
+                     "Keep these timings separate from untraced runs.", ""]
+        if protocol == "mqttsn":
+            text += [f"Gateway wakeup {metadata['Gateway wakeup']}. Publish QoS {metadata.get('Publish QoS', 0)}.",
+                     "QoS 0 counts local submissions. QoS 1 requires PUBACK. Subscribe requires SUBACK.", ""]
+    sections = summary.groupby(["scenario", "resource"]) if records else []
     for (scenario, resource), rows in sections:
         if rows.configuration.duplicated().any():
             raise ValueError("Ambiguous configurations in the same scenario")
         stem = f"{scenario}-{resource.replace('?', '-')}"
         title = f"{label}   /   {scenario}   ·   {resource}" if scenario != resource else f"{label}   /   {resource}"
         if "pki" in rows["mode"].values:
-            title += "   ·   " + rows.loc[rows["mode"] == "pki", "backend"].iloc[0]
+            title += "   ·   " + " / ".join(sorted(set(rows.loc[rows["mode"] == "pki", "backend"])))
         profile(rows, out, stem, title, context)
         matrix(rows, out, stem, title)
         text += [f"## {title}", ""]
@@ -202,7 +232,7 @@ def report(session, output=None):
                     extra = row.bytes - base.bytes.iloc[0]
                     text += [f"Compared with NoSec, {row.configuration} changed median time by "
                              f"{diff:+.3g} ms and mean traffic by {extra:+,.0f} bytes per client.", ""]
-        if len(pki) > 1:
+        if len(pki) > 1 and rows.runs.min() >= 3 and not int(metadata.get("Failed runs", 0)):
             for metric, what, unit in [("median_ms", "median time", "ms"), ("bytes", "mean traffic", "bytes")]:
                 best = pki.loc[pki[metric].idxmin()]
                 ties = int(pki[metric].eq(best[metric]).sum())

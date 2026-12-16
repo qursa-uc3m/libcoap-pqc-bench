@@ -90,7 +90,7 @@ def save_energy_summary(state: MeasurementState, output_file: str, is_codecarbon
         energy_wh = state.energy / 3600
 
     power_std = calculate_stddev(state.power_values)
-    energy_std = power_std * duration / 3600 if power_std > 0 else 0
+    # One integration has no between-batch standard deviation.
 
     summary_file = os.path.splitext(output_file)[0] + ".csv"
     with open(summary_file, 'w', newline='') as f:
@@ -105,7 +105,7 @@ def save_energy_summary(state: MeasurementState, output_file: str, is_codecarbon
                         f"{avg_power:.6f}", f"{temp:.1f}", f"{avg_power:.6f}",
                         f"{max_power:.6f}", f"{energy_wh:.10f}"])
         writer.writerow(["0", "0", "0", f"{power_std:.6f}", "0",
-                        f"{power_std:.6f}", "0", f"{energy_std:.6f}"])
+                        f"{power_std:.6f}", "0", ""])
 
     print(f"Energy summary saved to {summary_file}", file=__import__('sys').stderr)
     with open(f"{summary_file}.done", 'w') as f:

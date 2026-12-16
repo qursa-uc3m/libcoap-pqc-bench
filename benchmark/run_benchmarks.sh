@@ -45,7 +45,13 @@ CERT_CONFIGS_FILTER=""
 SECURITY_MODES="pki psk nosec"
 SKIP_CONFIRM="false"
 VERBOSE="false"
-MAX_RETRIES=2
+MAX_RETRIES=1
+BENCH_SEED=1
+BENCH_MESSAGES=${BENCH_MESSAGES:-1}
+BENCH_GATEWAY_WAKEUP=${BENCH_GATEWAY_WAKEUP:-eventfd}
+BENCH_QOS=0
+export BENCH_DEADLINE=""
+export BENCH_QOS BENCH_MESSAGES BENCH_GATEWAY_WAKEUP BENCH_TRACE_SEED BENCH_OUTCOME
 BENCHMARK_FAILURES=0
 RESOURCES="time,async"  # Default resources to test
 ASYNC_DELAY=""          # Optional delay parameter for async resource
@@ -89,7 +95,7 @@ show_help() {
     echo "  -pause SECONDS        Pause between runs (defaults in config.env)"
     echo "  -rasp                 Enable RASP server mode (default: local server)"
     echo "  -energy               CodeCarbon locally or FNIRSI with -rasp"
-    echo "  -backend NAME         native (default), liboqs (ML-KEM callback), or oqs-experimental"
+    echo "  -backend NAME         native (default), liboqs (ML-KEM callback), oqs-experimental or mixed"
     echo "  -report               Aggregate and plot this session after completion"
     echo "  -cert-filter PATTERN  Only run certificate configs matching pattern (comma-separated)"
     echo "  -security MODES       Security modes to test (comma-separated: pki,psk,nosec)"
@@ -102,8 +108,13 @@ show_help() {
     echo "                        MQTT-SN: pub,sub (pub=publisher, sub=subscriber)"
     echo "                        Default: A,B,C (CoAP) or pub,sub (MQTT-SN)"
     echo "  -iterations N         Run each test configuration N times (enables iteration mode)"
-    echo "  -network CONDITION    Network condition label (e.g., fiducial, smart-home, smart-factory, public-transport)"
-    echo "                        Overrides automatic detection"
+    echo "  -network NAME         Verify a named profile or record a custom label"
+    echo "  -seed N               Randomized complete blocks and Observe trace (default 1)"
+    echo "  -messages N           GETs or publishes per session (default 1)"
+    echo "  -deadline SECONDS     Override client process timeout (positive seconds)"
+    echo "  -attempts N           Maximum batch attempts (default 1)"
+    echo "  -gateway-wakeup MODE  eventfd (default) or poll"
+    echo "  -qos 0|1              MQTT-SN publish submission (0) or PUBACK (1)"
     echo "  -groups GROUPS        KEM groups, comma separated (default ML_KEM_768)"
     echo "                        'all' selects $ALL_GROUPS"
     echo "                        with -backend liboqs, all selects $OQS_GROUPS"
@@ -178,7 +189,7 @@ check_dependencies() {
     fi
     if [[ $BACKEND == liboqs ]]; then
         [[ -f $REPO_ROOT/.deps/local/lib/bench_oqs.so ]] || fail "Run scripts/install_liboqs_for_wolfssl.sh"
-    elif [[ $BACKEND == oqs-experimental ]]; then
+    elif [[ $BACKEND == oqs-experimental || $BACKEND == mixed ]]; then
         grep -q 'wolfssl/oqs_groups.def' "$REPO_ROOT/.deps/local/include/wolfssl/ssl.h" ||
             fail "Build both endpoints with scripts/install_wolfssl.sh --experimental-oqs"
     fi
@@ -230,8 +241,8 @@ run_scenarios_for_config() {
     # MQTT-SN uses different scenarios (pub, sub) than CoAP (A, B, C)
     if [ "$PROTOCOL" == "mqttsn" ]; then
         # MQTT-SN scenarios: pub and sub
-        [[ "$SCENARIOS" == *"pub"* ]] && run_benchmark "$sec_mode" "pub" "" "$cert_config" "" "$iteration"
-        [[ "$SCENARIOS" == *"sub"* ]] && run_benchmark "$sec_mode" "sub" "" "$cert_config" "" "$iteration"
+        [[ "$SCENARIOS" == *"pub"* ]] && queue_case "$sec_mode" "pub" "" "$cert_config" "" "$iteration"
+        [[ "$SCENARIOS" == *"sub"* ]] && queue_case "$sec_mode" "sub" "" "$cert_config" "" "$iteration"
         return
     fi
 
@@ -251,13 +262,13 @@ run_scenarios_for_config() {
         case "$resource" in
             time)
                 # Scenario A: time + confirmable
-                [[ "$SCENARIOS" == *"A"* ]] && run_benchmark "$sec_mode" "$resource" "con" "$cert_config" "$delay" "$iteration"
+                [[ "$SCENARIOS" == *"A"* ]] && queue_case "$sec_mode" "$resource" "con" "$cert_config" "$delay" "$iteration"
                 # Scenario C: time + non-confirmable
-                [[ "$SCENARIOS" == *"C"* ]] && run_benchmark "$sec_mode" "$resource" "non" "$cert_config" "$delay" "$iteration"
+                [[ "$SCENARIOS" == *"C"* ]] && queue_case "$sec_mode" "$resource" "non" "$cert_config" "$delay" "$iteration"
                 ;;
             async|example_data)
                 # Scenario B: async/observe
-                [[ "$SCENARIOS" == *"B"* ]] && run_benchmark "$sec_mode" "$resource" "" "$cert_config" "$delay" "$iteration"
+                [[ "$SCENARIOS" == *"B"* ]] && queue_case "$sec_mode" "$resource" "" "$cert_config" "$delay" "$iteration"
                 ;;
             *)
                 log "WARNING" "Unknown resource type: $resource, skipping"
@@ -266,12 +277,24 @@ run_scenarios_for_config() {
     done
 }
 
+queue_case() {
+    printf '%s;%s;%s;%s;%s;%s\n' "$BENCH_GROUP" "$1" "$2" "$3" "$4" "$5"
+}
+
 run_benchmark() {
     local mode=$1 resource=$2 confirm=$3 cert=$4 delay=$5 iteration=$6
     local retry log_file status=1
     trap 'exit 130' INT TERM
     local -a args=(-n "$NUM_CLIENTS" -sec-mode "$mode")
-    if [[ $mode == pki ]]; then args+=(-backend "$BACKEND" -cert-config "$cert"); fi
+    local backend=native
+    if [[ $mode == pki ]]; then
+        backend=$BACKEND
+        if [[ $backend == mixed ]]; then
+            backend=native
+            [[ ,$EXPERIMENTAL_GROUPS, != *",$BENCH_GROUP,"* ]] || backend=oqs-experimental
+        fi
+        args+=(-backend "$backend" -cert-config "$cert")
+    fi
     if [[ $PROTOCOL == mqttsn ]]; then
         args+=(-role "$resource")
     else
@@ -284,6 +307,7 @@ run_benchmark() {
     [[ -z $PARALLELIZATION ]] || args+=(-parallelization "$PARALLELIZATION")
     RUN_COUNT=$((RUN_COUNT+1))
     for ((retry=1; retry<=MAX_RETRIES; retry++)); do
+        BENCH_OUTCOME="outcome_${RUN_COUNT}_$retry.json"
         log_file="$BENCH_DATA_DIR/run_${RUN_COUNT}_${retry}.log"
         log INFO "Running $BENCH_GROUP ${args[*]} (attempt $retry)"
         "$BENCHMARK_SCRIPT_DIR/${PROTOCOL}_benchmark.sh" "${args[@]}" >"$log_file" 2>&1
@@ -293,7 +317,7 @@ run_benchmark() {
         else
             grep -E '^Warning:|^Saved ' "$log_file"
         fi
-        printf '%s;%s;%s;%s;%s;%s;%s;%s;%s\n' "$iteration" "$RUN_COUNT" "$retry" "$mode" "$BENCH_GROUP" "$cert" "$resource" "$confirm" "$status" >> "$SESSION_DIR/attempts.csv"
+        printf '%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s\n' "$iteration" "$RUN_COUNT" "$retry" "$mode" "$BENCH_GROUP" "$cert" "$resource" "$confirm" "$status" "$backend" "$BENCH_OUTCOME" >> "$SESSION_DIR/attempts.csv"
         ((status)) || break
         if (( retry < MAX_RETRIES )); then
             if [[ $RASP_SERVER == true ]]; then sleep "$TIMING_RETRY_REMOTE"; else sleep "$TIMING_RETRY_LOCAL"; fi
@@ -343,6 +367,12 @@ while [[ $# -gt 0 ]]; do
         *) [[ $# -ge 2 && -n $2 && $2 != -* ]] || fail "Missing value for $1" ;;
     esac
     case $1 in
+        -qos) BENCH_QOS=$2; shift 2 ;;
+        -seed) BENCH_SEED=$2; shift 2 ;;
+        -messages) BENCH_MESSAGES=$2; shift 2 ;;
+        -deadline) BENCH_DEADLINE=$2; shift 2 ;;
+        -attempts) MAX_RETRIES=$2; shift 2 ;;
+        -gateway-wakeup) BENCH_GATEWAY_WAKEUP=$2; shift 2 ;;
         -backend) BACKEND=$2; shift 2 ;;
         -report) REPORT=true; shift ;;
         -n)
@@ -488,7 +518,13 @@ if ! [[ "$ITERATIONS" =~ ^[0-9]+$ ]] || [ "$ITERATIONS" -lt 1 ]; then
 fi
 
 # Apply protocol-aware scenario default
-[[ $BACKEND == native || $BACKEND == liboqs || $BACKEND == oqs-experimental ]] || fail "Use native, liboqs or oqs-experimental"
+if [[ -n $BENCH_DEADLINE ]]; then
+    [[ $BENCH_DEADLINE =~ ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$ ]] || fail "Invalid deadline"
+fi
+[[ $BENCH_SEED =~ ^[0-9]+$ && $MAX_RETRIES =~ ^[1-9][0-9]*$ ]] || fail "Invalid seed or attempt count"
+[[ $BENCH_MESSAGES =~ ^[1-9][0-9]{0,5}$ && $BENCH_MESSAGES -le 100000 ]] || fail "Invalid message count"
+[[ $BENCH_GATEWAY_WAKEUP == eventfd || $BENCH_GATEWAY_WAKEUP == poll ]] || fail "Invalid gateway wakeup"
+[[ $BACKEND == native || $BACKEND == liboqs || $BACKEND == oqs-experimental || $BACKEND == mixed ]] || fail "Use native, liboqs, oqs-experimental or mixed"
 if [[ $RASP_SERVER == true ]]; then
     LOCAL_MODE=false
     ENERGY_MONITOR_TYPE=fnirsi
@@ -526,10 +562,19 @@ else
     fi
     if [[ -n $OBSERVE_TIME && -z $PARALLELIZATION ]]; then PARALLELIZATION=background; fi
 fi
+if [[ $BENCH_QOS != 0 && ( $BENCH_QOS != 1 || $PROTOCOL != mqttsn || $SCENARIOS != *pub* ) ]]; then
+    fail "QoS 1 requires MQTT-SN publish"
+fi
+if (( BENCH_MESSAGES > 1 )) && [[ -n $OBSERVE_TIME || $SCENARIOS == *sub* ]]; then
+    fail "Session reuse requires GET without Observe or publish only"
+fi
 if [[ $SECURITY_MODES == *pki* ]]; then
     allowed=$ALL_GROUPS
     if [[ $BACKEND == liboqs ]]; then
         allowed=$OQS_GROUPS
+    elif [[ $BACKEND == mixed ]]; then
+        allowed="$ALL_GROUPS,$EXPERIMENTAL_GROUPS"
+        GROUPS_LIST=${GROUPS_LIST:-ML_KEM_768,HQC_3}
     elif [[ $BACKEND == oqs-experimental ]]; then
         allowed=$EXPERIMENTAL_GROUPS
         GROUPS_LIST=${GROUPS_LIST:-HQC_1}
@@ -649,7 +694,7 @@ SESSION_PREFIX="$([ "$RASP_SERVER" == "true" ] && echo "rasp" || echo "local")"
 mkdir -p "$RAW_DATA_DIR/$PROTOCOL" || exit 1
 SESSION_DIR=$(mktemp -d "$RAW_DATA_DIR/$PROTOCOL/${SESSION_PREFIX}_${PROTOCOL}_$(date +%m%d)_${NETWORK_CONDITION}_XXXXXX") || exit 1
 SESSION_ID=${SESSION_DIR##*/}
-echo "iteration;run;attempt;mode;group;cert;resource;confirm;exit_status" > "$SESSION_DIR/attempts.csv"
+echo "iteration;run;attempt;mode;group;cert;resource;confirm;exit_status;backend;outcome" > "$SESSION_DIR/attempts.csv"
 
 log "INFO" "Session ID: $SESSION_ID"
 log "INFO" "Network condition: $NETWORK_CONDITION ($NETWORK_CONDITION_SOURCE)"
@@ -661,6 +706,12 @@ mkdir -p "$SESSION_DIR"
 # Create metadata file for this session
 METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
 {
+    echo "Seed: $BENCH_SEED"
+    echo "Publish QoS: $BENCH_QOS"
+    echo "Messages per session: $BENCH_MESSAGES"
+    echo "Client deadline: ${BENCH_DEADLINE:-protocol default}"
+    echo "Maximum attempts: $MAX_RETRIES"
+    echo "Gateway wakeup: $BENCH_GATEWAY_WAKEUP"
     echo "Session ID: $SESSION_ID"
     echo "Protocol: $PROTOCOL"
     echo "Network Condition: $NETWORK_CONDITION"
@@ -687,36 +738,42 @@ METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
 } > "$METADATA_FILE"
 log "INFO" "Session metadata saved to: $METADATA_FILE"
 
-# Iterate through each iteration
-for ((iteration=1; iteration<=ITERATIONS; iteration++)); do
-    log "HEADER" "Starting Iteration $iteration of $ITERATIONS"
+check_network() {
+    local file=$1 flag=--local actual=unknown
+    [[ $RASP_SERVER != true ]] || flag=--remote
+    if timeout 8 "$REPO_ROOT/network_emulation/net_config.sh" "$flag" snapshot >"$file"; then
+        actual=$("$PYTHON" "$REPO_ROOT/network_emulation/profiles.py" <"$file")
+    fi
+    case "$NETWORK_CONDITION" in
+        fiducial|smart-home|smart-factory|public-transport)
+            [[ $NETWORK_CONDITION == "$actual" ]] || fail "Expected $NETWORK_CONDITION, detected $actual. See $file" ;;
+    esac
+}
 
+# One complete block per iteration. Save the actual order before starting.
+for ((iteration=1; iteration<=ITERATIONS; iteration++)); do
     BENCH_DATA_DIR="$SESSION_DIR/iter_$iteration"
     mkdir "$BENCH_DATA_DIR" || exit 1
-
-    # Iterate through security modes
-    for sec_mode in $SECURITY_MODES; do
-        log "HEADER" "Starting $sec_mode mode benchmarks (Iteration $iteration)"
-
-        if [ "$sec_mode" == "pki" ]; then
-            # PKI mode: iterate through KEM groups and certificate configurations
-            for group in "${GROUPS_ARRAY[@]}"; do
-                log "INFO" "Setting KEM group to: $group"
-                BENCH_GROUP="$group"
-
-                for cert_config in $cert_configs; do
-                    run_scenarios_for_config "$sec_mode" "$cert_config" "$iteration"
+    BENCH_TRACE_SEED="$BENCH_SEED/$iteration"
+    check_network "$BENCH_DATA_DIR/network-before.txt"
+    {
+        for sec_mode in $SECURITY_MODES; do
+            if [[ $sec_mode == pki ]]; then
+                for BENCH_GROUP in "${GROUPS_ARRAY[@]}"; do
+                    for cert in $cert_configs; do
+                        run_scenarios_for_config pki "$cert" "$iteration"
+                    done
                 done
-
-                log INFO "Finished group $group"
-            done
-        else
-            # PSK and NOSEC modes: no algorithm iteration needed
-            BENCH_GROUP=""
-            run_scenarios_for_config "$sec_mode" "" "$iteration"
-        fi
-
-    done
+            else
+                BENCH_GROUP=""
+                run_scenarios_for_config "$sec_mode" "" "$iteration"
+            fi
+        done
+    } | "$PYTHON" "$BENCHMARK_SCRIPT_DIR/block.py" "$BENCH_SEED" "$iteration" >"$BENCH_DATA_DIR/order.csv" || exit 1
+    while IFS=';' read -r BENCH_GROUP mode resource confirm cert delay; do
+        run_benchmark "$mode" "$resource" "$confirm" "$cert" "$delay" "$iteration" </dev/null
+    done < "$BENCH_DATA_DIR/order.csv"
+    check_network "$BENCH_DATA_DIR/network-after.txt"
 done
 create_iteration_summary
 echo "Failed runs: $BENCHMARK_FAILURES" >> "$METADATA_FILE"
@@ -731,10 +788,10 @@ log "HEADER" "Benchmark Suite Completed"
 log "SUCCESS" "Total duration: ${HOURS}h ${MINUTES}m ${SECONDS}s"
 
 log INFO "Results in $SESSION_DIR"
-(( BENCHMARK_FAILURES == 0 )) || fail "$BENCHMARK_FAILURES runs failed. See $SESSION_DIR/attempts.csv"
 if [[ $REPORT == true ]]; then
     "$PYTHON" "$REPO_ROOT/libcoap-plots/report.py" "$SESSION_DIR" || exit 1
 else
     log INFO "Analyze with $PYTHON $REPO_ROOT/libcoap-plots/report.py $SESSION_DIR"
 fi
+(( BENCHMARK_FAILURES == 0 )) || fail "$BENCHMARK_FAILURES runs failed. See $SESSION_DIR/attempts.csv"
 log SUCCESS "All $RUN_COUNT configurations completed"
