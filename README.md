@@ -2,6 +2,8 @@
 
 Measure the time, traffic, server CPU cycles and energy required for CoAP and MQTT-SN client workflows. Run locally for development or put the server or gateway on a Raspberry Pi. The controller runs the clients, packet capture, energy monitor and analysis.
 
+[MQTT-SN retransmission findings and handoff](MQTTSN-RETRANSMISSIONS.md) · [17 December pilot data and paper figures](benchmark/results/2026-12-17/README.md)
+
 | Protocol | Implementation | Security | Scenarios |
 |---|---|---|---|
 | CoAP | libcoap + wolfSSL | DTLS 1.3 PKI or PSK, plain UDP | A confirmable GET, B delayed response or Observe, C non-confirmable GET |
@@ -43,6 +45,10 @@ The CoAP installer puts the binaries in `libcoap/build/bin`. The optional `--cus
 The [gateway installer](scripts/install_paho_mqttsn_gateway.sh) builds separate UDP and DTLS binaries for MQTT-SN 1.2 and 2.0. Timed sessions use MQTT-SN 1.2. See the [gateway notes](benchmark/mqttsn-gateway-config/README.md) for upgrades and the separate 2.0 connectivity check. Start a broker on the gateway host, by default at `127.0.0.1:1883`.
 
 The [Paho clients](https://github.com/qursa-uc3m/paho-mqttsn-pqc-clients) are the default. Use `-mqttsn-client wolfmqtt` for the wolfMQTT 2.2.0 control. The client installer accepts `paho` (default), `wolfmqtt` or `both`. When upgrading an existing wolfMQTT installation, rerun `./scripts/install_wolfmqtt.sh` before rebuilding the control.
+
+For the loss experiments, rebuild both the gateway and clients. The [retransmission notes](benchmark/METHODOLOGY.md#mqtt-sn-retransmissions) cover the wolfMQTT DTLS fix, the optional application timer and the local packet-loss tests.
+
+Building the gateway first lets the client installer reuse its `MQTTSNPacket/src` directory when the clean source tree matches the client's Eclipse Paho pin. Otherwise CMake fetches the pinned codec separately. Both builds produce their own shared libraries.
 
 ### Prepare security material
 
@@ -215,7 +221,7 @@ Set `OQS_ALGORITHMS` to a semicolon-separated liboqs CMake list to select other 
 | liboqs | 0.17.0 | Experimental DTLS groups, ML-KEM adapter, certificate provider and primitive tests |
 | [wolfssl-oqs-groups](https://github.com/qursa-uc3m/wolfssl-oqs-groups) | [`4a5075c`](benchmark/oqs/groups.rev) | Versioned wolfSSL patch and liboqs implementation for HQC and FrodoKEM |
 | [wolfssl-oqs-callback](https://github.com/qursa-uc3m/wolfssl-oqs-callback) | [`ff5a1b2`](benchmark/oqs/woqs.rev) | External wolfCrypt ML-KEM callback for liboqs |
-| oqs-provider | `4e35abd` on main | Falcon support for OpenSSL |
+| oqs-provider | `9b60faa` on main | Falcon support for OpenSSL |
 
 The certificate installer uses a compatible oqs-provider revision because 0.12.0 references identifiers removed in liboqs 0.17.0. The libraries live under `.deps/local` and the certificate CLI under `.deps/openssl-local`. The installers leave system libraries and shell startup files alone.
 

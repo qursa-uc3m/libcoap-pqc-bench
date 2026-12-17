@@ -1,0 +1,17 @@
+profile,client,workload,attempts,completed,timeout_before_dtls_ready,timeout_connect_to_connack,timeout_connack_to_request,timeout_request_to_operation
+fiducial,paho,pub,320,320,0,0,0,0
+fiducial,paho,sub,320,320,0,0,0,0
+fiducial,wolfmqtt,pub,320,320,0,0,0,0
+fiducial,wolfmqtt,sub,320,320,0,0,0,0
+public-transport,paho,pub,320,288,0,7,16,9
+public-transport,paho,sub,320,287,2,12,7,12
+public-transport,wolfmqtt,pub,320,224,63,18,4,11
+public-transport,wolfmqtt,sub,320,240,40,14,12,14
+smart-factory,paho,pub,320,297,0,11,8,4
+smart-factory,paho,sub,320,302,0,8,4,6
+smart-factory,wolfmqtt,pub,320,274,19,9,8,10
+smart-factory,wolfmqtt,sub,320,268,27,9,8,8
+smart-home,paho,pub,320,319,0,0,0,1
+smart-home,paho,sub,320,317,0,2,0,1
+smart-home,wolfmqtt,pub,320,315,2,3,0,0
+smart-home,wolfmqtt,sub,320,313,4,2,1,0

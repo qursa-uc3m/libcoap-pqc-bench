@@ -1,0 +1,31 @@
+                  success  timeout
+network
+fiducial             2260        0
+public-transport     1998      262
+smart-factory        2108      152
+smart-home           2243       17
+                        count   sum
+network          mode
+fiducial         nosec     14    14
+                 pki     2240  2240
+                 psk        6     6
+public-transport nosec     14    13
+                 pki     2240  1979
+                 psk        6     6
+smart-factory    nosec     14    14
+                 pki     2240  2088
+                 psk        6     6
+smart-home       nosec     14    14
+                 pki     2240  2223
+                 psk        6     6
+status  timeout
+124     True       431
+dtype: int64
+Total successful 8609 Total timeouts 431
+Two successes per batch 4184
+CoAP A
+  stack case          network   n  completed  timeouts  median_ms    mean_ms   mean_bytes  median_bytes
+libcoap    A         fiducial 320        320         0  19.886661  34.638736 13000.146875       10814.0
+libcoap    A       smart-home 320        320         0  72.447812  94.561989 12937.943750       10716.5
+libcoap    A    smart-factory 320        320         0 198.941528 413.037392 13319.168750       10785.0
+libcoap    A public-transport 320        318         2 473.931011 862.014447 13629.465409       10987.0
