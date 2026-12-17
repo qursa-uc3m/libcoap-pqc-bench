@@ -2,8 +2,7 @@ diff --git a/src/mqtt_socket.c b/src/mqtt_socket.c
 index 914a2dd..a816604 100644
 --- a/src/mqtt_socket.c
 +++ b/src/mqtt_socket.c
-@@ -30,6 +30,7 @@
-
+@@ -31,5 +31,6 @@
  #include "wolfmqtt/mqtt_client.h"
  #include "wolfmqtt/mqtt_socket.h"
 +#include <bench_events.h>

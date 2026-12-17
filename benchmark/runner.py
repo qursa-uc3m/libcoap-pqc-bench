@@ -57,6 +57,9 @@ def options():
     a = p.parse_args()
     a.qos = int(env.get("BENCH_QOS", "0")) if a.protocol == "mqttsn" and a.role == "pub" else None
     a.messages = int(env.get("BENCH_MESSAGES", "1"))
+    a.mqttsn_retry_ms = int(env.get("BENCH_MQTTSN_RETRY_MS", "0"))
+    if not 0 <= a.mqttsn_retry_ms <= 60000 or (a.mqttsn_retry_ms and a.protocol != "mqttsn"):
+        p.error("BENCH_MQTTSN_RETRY_MS requires MQTT-SN and a value between 0 and 60000")
     if not 1 <= a.messages <= 100000 or (a.side == "client" and a.messages > 1 and
             (a.s or (a.protocol == "mqttsn" and a.role != "pub"))):
         p.error("Reuse requires GET without Observe or MQTT-SN publish")
@@ -154,6 +157,7 @@ def server_command(a, work):
     with socket.create_connection((settings["BrokerName"], int(settings["BrokerPortNo"])), timeout=3):
         pass
     if a.pki:
+        env["MQTTSN_DTLS_TRACE"] = "1"
         settings.update(DtlsCertsKey=a.cert, DtlsPrivKey=a.key)
     config = (template / "gateway.conf").read_text()
     for key, value in settings.items():
@@ -184,6 +188,17 @@ def perf_control(controls, command):
     # perf versions can include the C string terminator in the FIFO reply.
     if not select.select([ack], [], [], 5)[0] or os.read(ack, 64).rstrip(b"\r\n\0") != b"ack":
         raise RuntimeError("Missing perf control acknowledgement")
+
+
+def process_clock(pid):
+    """Return a POSIX CPU clock for the whole child process, including its threads."""
+    import ctypes
+
+    clock_id = ctypes.c_int()
+    getclock = getattr(ctypes.CDLL(None), "clock_getcpuclockid", None)
+    if getclock is None or getclock(pid, ctypes.byref(clock_id)):
+        return None
+    return clock_id.value
 
 
 def serve(a, work):
@@ -231,6 +246,9 @@ def serve(a, work):
             return
         print("READY", flush=True)
         marks = []
+        # With perf, proc is the wrapper and its clock would measure the wrong process.
+        clock = None if available else process_clock(proc.pid)
+        cpu_marks = []
         for command in ("enable", "disable", "stop"):
             while not select.select([sys.stdin], [], [], .5)[0]:
                 if proc.poll() is not None:
@@ -240,6 +258,8 @@ def serve(a, work):
             if command != "stop":
                 if controls:
                     perf_control(controls, command)
+                if clock is not None:
+                    cpu_marks.append(time.clock_gettime_ns(clock))
                 marks.append(time.monotonic())
                 print(command, flush=True)
     finally:
@@ -255,6 +275,7 @@ def serve(a, work):
         raise RuntimeError("Missing performance counter")
     sha256 = digest(ROOT / ".deps/local/lib/libwolfssl.so")
     print(json.dumps({"cycles": value, "server_window_s": marks[1]-marks[0], "machine": os.uname().machine,
+                      "server_cpu_ms": (cpu_marks[1]-cpu_marks[0])/1e6 if cpu_marks else None,
                       "binary": binary.name, "binary_sha256": digest(binary),
                       "groups_revision": GROUPS_REVISION if a.backend == "oqs-experimental" else None,
                       "wolfssl_sha256": sha256, "dtls_trace": tracing(sha256),
@@ -307,7 +328,12 @@ def server(a, work):
 def capture(a, work):
     interface = env["BRIDGE_INTERFACE" if a.rasp else "LOCAL_CAPTURE_INTERFACE"]
     path = work / "traffic.pcapng"
-    cmd = ["dumpcap", "-i", interface, "-f", f"udp port {a.port} and host {a.host}", "-w", path]
+    capture_filter = f"udp port {a.port} and host {a.host}"
+    if not a.coap:
+        # Gateway discovery advertisements share the server port. They are
+        # multicast, independent of the measured unicast client exchanges.
+        capture_filter += " and not dst net 224.0.0.0/4"
+    cmd = ["dumpcap", "-i", interface, "-f", capture_filter, "-w", path]
     with (work / "capture.log").open("w") as log:
         proc = sp.Popen(cmd, stderr=log, start_new_session=True)
         try:
@@ -500,6 +526,11 @@ def verify(a, work, group, client=None, *, per_client=False):
     if not per_client:
         server_log = (work / "server.log").read_text(errors="replace")
         endpoints.append(("server", server_log))
+        if a.protocol == "mqttsn":
+            accepted = re.findall(r"DTLS accepted version=(\S+) group=(\S+)", server_log)
+            # A failed workflow can still have completed its handshake.
+            if len(accepted) < n or set(accepted) != set(matches):
+                raise RuntimeError(f"Expected at least {n} gateway negotiations for {expected}, got {accepted}")
     if a.backend != "liboqs" and any("wolfssl-oqs-callback " in log for _, log in endpoints):
         raise RuntimeError(f"Unexpected ML-KEM callback in {a.backend} run")
     if a.backend == "native":
@@ -580,6 +611,7 @@ def run(a):
         raise RuntimeError("Missing gateway wakeup marker. Rebuild gateway")
     metadata.update(group=group, backend=a.backend, energy=monitor, window=window,
                     mqttsn_client=a.mqttsn_client, mqttsn_version=None if a.coap else "1.2",
+                    mqttsn_retry_ms=None if a.coap else a.mqttsn_retry_ms,
                     mqttsn_library_sha256=None if a.coap else digest(mqttsn_library(a.mqttsn_client)),
                     gateway_wakeup=None if a.coap else a.gateway_wakeup,
                     host=a.host, messages=a.messages, qos=a.qos, deadline=a.deadline,

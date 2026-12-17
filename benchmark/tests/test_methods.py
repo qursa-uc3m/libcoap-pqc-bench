@@ -59,6 +59,8 @@ class Methods(unittest.TestCase):
                 self.assertEqual(command[0].parts[-3:], ("MQTTSNGateway", "bin-" + transport, "MQTT-SNGateway"))
                 self.assertEqual(os.environ["MQTTSN_BROKER_WAKEUP"], wake)
                 self.assertEqual(os.environ["MQTTSN_DTLS_BIND"], "127.0.0.1")
+                if mode == "pki":
+                    self.assertEqual(os.environ["MQTTSN_DTLS_TRACE"], "1")
                 if backend == "oqs-experimental":
                     self.assertEqual(os.environ["MQTTSN_DTLS_GROUPS"], ":".join(EXPERIMENTAL_KEMS))
                     self.assertNotIn("BENCH_KEM_BACKEND", os.environ)
@@ -100,6 +102,19 @@ class Methods(unittest.TestCase):
         self.assertNotEqual(schedule(rows, 1, 3), plan)
         self.assertEqual(observe_trace("1/1", 90), observe_trace("1/1", 90))
         self.assertNotEqual(observe_trace("1/1", 90), observe_trace("1/2", 90))
+
+    def test_application_retries_are_one_operation(self):
+        d = self.root / "1"
+        d.mkdir()
+        (d/"status").write_text("0")
+        (d/"time_output.txt").write_text("0.008")
+        (d/"client.log").write_text(
+            "BENCH port 48099\nBENCH connect 1000000\nBENCH mqttsn_retry 2000000\n"
+            "BENCH connack 3000000\nBENCH request 4000000\nBENCH mqttsn_retry 5000000\n"
+            "BENCH operation 7000000\n")
+        row = client_result(d, False, 1)
+        self.assertEqual((row["mqttsn_retries"], row["operations"]), (2, 1))
+        self.assertEqual((row["connect_ms"], row["first_operation_ms"]), (2, 3))
 
     def test_phases_and_timeout(self):
         d = self.root / "1"
@@ -185,6 +200,9 @@ class Methods(unittest.TestCase):
         row = measure()
         self.assertEqual((row.handshake_success_rate, row.first_success_rate, row.first_timeouts), (1,0,1))
         self.assertEqual((row.gross_j_per_operation, row.incremental_j_per_operation), (40,10))
+        (folder/name).write_text(json.dumps(dict(data, mqttsn_retry_ms=2000)))
+        with self.assertRaisesRegex(ValueError, "Mixed builds or workloads"):
+            measure()
         data.update(mqttsn_client="paho", mqttsn_version="1.2")
         (folder/name).write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "Mixed MQTT-SN"):
@@ -197,6 +215,8 @@ class Methods(unittest.TestCase):
     def test_cli_guards(self):
         for flags in [["-deadline", "0.00"], ["-attempts", "0"], ["-seed", "a"], ["-messages", "2", "-s", "4"],
                       ["-messages", "2", "-protocol", "mqttsn"], ["-qos", "1"],
+                      ["-mqttsn-retry-ms", "1"], ["-protocol", "mqttsn", "-mqttsn-retry-ms", "60001"],
+                      ["-protocol", "mqttsn", "-mqttsn-retry-ms", "-1"],
                       ["-gateway-wakeup", "busy"], ["-protocol", "mqttsn", "-mqttsn-client", "2.0"]]:
             p = subprocess.run([HERE/"run_benchmarks.sh", "-n", "1", "-y", *flags],
                                capture_output=True, timeout=4)

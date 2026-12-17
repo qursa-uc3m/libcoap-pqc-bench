@@ -1,4 +1,7 @@
 import os
+import sys
+import shutil
+from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -95,6 +98,33 @@ def setup_matplotlib_style(use_latex=True):
     # Return the rcParams in case they're needed
     return plt.rcParams
 
+def configure_style():
+    """Use the original TeX typography where the plotting dependencies are installed."""
+    use_tex = all(shutil.which(exe) for exe in ("latex", "dvipng", "kpsewhich"))
+    if use_tex:
+        import subprocess
+        use_tex = all(subprocess.run(["kpsewhich", name], stdout=subprocess.DEVNULL).returncode == 0
+                      for name in ("type1cm.sty", "type1ec.sty", "siunitx.sty"))
+    setup_matplotlib_style(use_latex=use_tex)
+    if not use_tex:
+        plt.rcParams.update({"font.family": "serif", "mathtext.fontset": "cm"})
+
+
+class PlotSource:
+    """Supply measured values directly to the same functions used for historical CSVs."""
+
+    def __init__(self, output):
+        self.output = output
+        self.records = {}
+
+
+def plot_paths(data_dir, suffix):
+    if isinstance(data_dir, PlotSource):
+        return data_dir, data_dir.output
+    path, plots = setup_output_dirs(data_dir, suffix)
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), path), plots
+
+
 def parse_metric_with_unit(metric_str):
     """
     Parse a metric string to extract the base metric and any unit conversion.
@@ -182,12 +212,18 @@ def format_labels(metric, target_unit=None):
     Returns:
         str: Properly formatted LaTeX string with underscores removed
     """
+    if metric == "success":
+        return "First-attempt success (percent)"
+    if metric == "handshake":
+        return "DTLS handshake duration (ms)"
+    if metric == "idle":
+        return "Idle energy (mWh)"
     if not metric:
         return ""
         
     # Format based on metric type
     if "cpu_cycles" in metric.lower():
-        return r'CPU Cycles ($\times 10^9$)'
+        return r'CPU Cycles'
     elif metric.lower() == "energy (wh)":
         return r'Energy (mWh)' if target_unit == "mWh" else r'Energy (Wh)'
     elif "power" in metric.lower() and "max" in metric.lower():
@@ -226,6 +262,10 @@ def read_csv(file_path, metric_column, n, target_unit=None):
     Returns:
         tuple: Metric value and standard deviation value, or None, None if an error occurs.
     """
+    if isinstance(file_path, dict):
+        value, sd = file_path.get(metric_column, (None, None))
+        return (convert_value_based_on_unit(value, metric_column, target_unit),
+                convert_value_based_on_unit(sd, metric_column, target_unit))
     try:
         df = pd.read_csv(file_path, sep=';')
         
@@ -253,6 +293,8 @@ def read_csv(file_path, metric_column, n, target_unit=None):
             metric_value = pd.to_numeric(df.iloc[mean_idx][metric_column])
             std_dev_value = pd.to_numeric(df.iloc[std_idx][metric_column])
             
+            if pd.isna(metric_value):
+                return None, None
             # Apply unit conversion if needed
             metric_value = convert_value_based_on_unit(metric_value, metric_column, target_unit)
             std_dev_value = convert_value_based_on_unit(std_dev_value, metric_column, target_unit)
@@ -301,6 +343,8 @@ def read_csv_discrete(file_path, metric_column, n, target_unit=None):
     Returns:
         dict: Dictionary with 'mean', 'std', 'mode', 'min', 'max' values
     """
+    if isinstance(file_path, dict):
+        return file_path.get(metric_column + "_range")
     try:
         df = pd.read_csv(file_path, sep=';')
         
@@ -403,7 +447,7 @@ def read_csv_discrete(file_path, metric_column, n, target_unit=None):
         print(f"Error reading {file_path}: {e}")
         return None
     
-def extract_iteration_summaries(file_path, metric_name, expected_iterations=5, use_mode_for_discrete=True):
+def extract_iteration_summaries(file_path, metric_name, expected_iterations=None, use_mode_for_discrete=True):
     """
     Extract iteration summary statistics from CSV file.
     
@@ -422,6 +466,8 @@ def extract_iteration_summaries(file_path, metric_name, expected_iterations=5, u
     Returns:
         numpy.array: Array of iteration summary values (means for continuous, modes for discrete)
     """
+    if isinstance(file_path, dict):
+        return file_path.get(metric_name + "_samples", [])
     try:
         df = pd.read_csv(file_path, sep=';')
         
@@ -495,7 +541,7 @@ def extract_iteration_summaries(file_path, metric_name, expected_iterations=5, u
         print(f"    Extracted {len(iteration_values)} iteration {value_type}s")
         print(f"    Values: {[f'{v:.6f}' for v in iteration_values]}")  # Better formatting
         
-        if len(iteration_values) != expected_iterations:
+        if expected_iterations is not None and len(iteration_values) != expected_iterations:
             print(f"    WARNING: Expected {expected_iterations} iterations, got {len(iteration_values)}")
         
         return iteration_values
@@ -515,6 +561,8 @@ def find_files(base_dir, pattern):
     Returns:
         list: List of matching file paths.
     """
+    if isinstance(base_dir, PlotSource):
+        return [base_dir.records[pattern]] if pattern in base_dir.records else []
     try:
         matching_files = glob.glob(os.path.join(base_dir, pattern))
         return matching_files
@@ -642,9 +690,17 @@ def setup_output_dirs(data_dir, custom_suffix=None):
         data_dir_ = f"{data_dir}/aggregated"
         plots_dir = f"{data_dir}/plots"
     
-    return data_dir_, plots_dir
+    return data_dir_, os.environ.get("BENCH_PLOTS_DIR", plots_dir)
 
-def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False):
+def plot_patterns(source, algorithm, *args):
+    patterns = get_file_patterns(algorithm, *args)
+    # A current PSK run has no key exchange group. Draw it only once.
+    if isinstance(source, PlotSource) and algorithm != "PSK":
+        patterns["psk"] = None
+    return patterns
+
+
+def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False, save=plt.savefig):
     """
     Create scatter plots for the specified metric and algorithms under different security modes.
     
@@ -661,15 +717,7 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
         custom_suffix (str): Optional suffix for data and plot directories.
         target_unit (str or None): Target unit for conversion if needed.
     """
-    # Get the absolute path of the script's directory
-    script_directory = os.path.dirname(os.path.realpath(__file__))
-    
-    # Get data and plots directories
-    data_dir_, plots_dir = setup_output_dirs(data_dir,custom_suffix)
-    data_dir_path = os.path.join(script_directory, data_dir_)
-    
-    print(f"Data directory: {data_dir_path}")
-    print(f"Plot directory: {plots_dir}")
+    data_dir_path, plots_dir = plot_paths(data_dir, custom_suffix)
     
     # Create a figure and axis
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -712,7 +760,7 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
 
     if scenario not in ["pub", "sub"]:
         for algorithm in algorithms_list:
-            patterns = get_file_patterns(algorithm, "", n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, "", n, s, p, scenario, rasp, filtering)
             psk_files = find_files(data_dir_path, patterns['psk'])
 
             if psk_files:
@@ -722,14 +770,14 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
                     data['psk']['values'].append(metric_value_psk)
                     data['psk']['std_devs'].append(std_dev_psk)
                     data['psk']['algorithms'].append(algorithm)
-            else:
+            elif patterns["psk"]:
                 print(f"Warning: Could not find PSK file for algorithm {algorithm}")
 
     # Get PKI data for each algorithm and certificate type
     for cert_type in cert_types_list:
         for algorithm in algorithms_list:
             # Get file patterns
-            patterns = get_file_patterns(algorithm, cert_type, n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, cert_type, n, s, p, scenario, rasp, filtering)
             
             # PKI file pattern
             pki_pattern = patterns['pki']
@@ -748,11 +796,11 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
                     data[cert_type]['values'].append(metric_value_pki)
                     data[cert_type]['std_devs'].append(std_dev_pki)
                     data[cert_type]['algorithms'].append(algorithm)
-            else:
+            elif not isinstance(data_dir, PlotSource):
                 print(f"Warning: Could not find PKI file for algorithm {algorithm} with {cert_type}")
     
     # Get nosec data
-    patterns = get_file_patterns("", "", n, s, p, scenario, rasp, filtering)
+    patterns = plot_patterns(data_dir_path, "", "", n, s, p, scenario, rasp, filtering)
     nosec_pattern = patterns['nosec']
     nosec_files = find_files(data_dir_path, nosec_pattern)
     
@@ -768,7 +816,7 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
         if metric_value_horizontal is not None:
             data['nosec']['value'] = metric_value_horizontal
             data['nosec']['std_dev'] = std_dev_horizontal
-    else:
+    elif not isinstance(data_dir, PlotSource):
         print(f"Warning: Could not find nosec file matching pattern {nosec_pattern}")
 
     # Plot data for each certificate type
@@ -878,15 +926,15 @@ def create_scatter_plot(metric, algorithms_list, cert_types_list, n, scenario, r
     clean_metric = display_metric.replace(' ', '_').replace('(', '').replace(')', '')
     
     # Create the directory if it doesn't exist
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
+    os.makedirs(f'{plots_dir}', exist_ok=True)
     
-    output_file = f'./{plots_dir}/scatter_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
+    output_file = f'{plots_dir}/scatter_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
     
-    plt.savefig(output_file, dpi=300)
+    save(output_file, dpi=300)
     print(f"Plot saved to {output_file}")
     plt.close()
 
-def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False):
+def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False, save=plt.savefig):
     """
     Create bar plot for the specified metric and algorithms under different security modes and scenarios.
 
@@ -903,15 +951,8 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
         custom_suffix (str): Optional suffix for data and plot directories.
         target_unit (str or None): Target unit for conversion, (ms for duration or mWh for Energy).
     """
-    script_directory = os.path.dirname(os.path.realpath(__file__))
-    
-    # Get data and plots directories
-    data_dir_, plots_dir = setup_output_dirs(data_dir,custom_suffix)
-    data_dir_path = os.path.join(script_directory, data_dir_)
-    
-    print(f"Data directory: {data_dir_path}")
-    print(f"Plot directory: {plots_dir}")
-    
+    data_dir_path, plots_dir = plot_paths(data_dir, custom_suffix)
+
     fig, ax = plt.subplots(figsize=(14, 8))
 
     # Generate colors for different certificate types
@@ -919,12 +960,14 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
     
     # Define signature families
     sig_families = {
+        'ML-DSA' : ['ML_DSA_44', 'ML_DSA_65', 'ML_DSA_87'],
         'Classical' : ['RSA_2048', 'EC_P256', 'EC_ED25519'],
         'DILITHIUM' : ['DILITHIUM_LEVEL2', 'DILITHIUM_LEVEL3', 'DILITHIUM_LEVEL5'],
         'FALCON' : ['FALCON_LEVEL1', 'FALCON_LEVEL5']
     }
     
     family_patterns = {
+        'ML-DSA' : '/',
         'Classical' : '', 
         'DILITHIUM' : 'x',
         'FALCON' : '.'
@@ -957,7 +1000,7 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
             
             # Process each certificate type (PKI)
             for cert_idx, cert_type in enumerate(cert_types_list):
-                patterns = get_file_patterns(algorithm, cert_type, n, s, p, scenario, rasp, filtering)
+                patterns = plot_patterns(data_dir_path, algorithm, cert_type, n, s, p, scenario, rasp, filtering)
                 
                 # Try PKI patterns
                 pki_pattern = patterns['pki']
@@ -985,7 +1028,7 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
                         print(f"Found data for {algorithm} {cert_type} {scenario}: {metric_value}")
             
             # Process PSK
-            patterns = get_file_patterns(algorithm, "", n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, "", n, s, p, scenario, rasp, filtering)
             psk_pattern = patterns['psk']
             psk_files = find_files(data_dir_path, psk_pattern)
             
@@ -1019,7 +1062,7 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
     for scen_idx, scenario in enumerate(scenarios):
         scenario_suffix = scenario_file_suffix(scenario)
         
-        patterns = get_file_patterns("", "", n, s, p, scenario, rasp, filtering)
+        patterns = plot_patterns(data_dir_path, "", "", n, s, p, scenario, rasp, filtering)
         nosec_pattern = patterns['nosec']
         nosec_files = find_files(data_dir_path, nosec_pattern)
         
@@ -1081,9 +1124,10 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
             if bar['pattern']:
                 rect[0].set_path_effects([path_effects.withStroke(linewidth=1, foreground='white')])
             
-            # Add error bar
-            ax.errorbar(pos, bar['value'], yerr=bar['std'], 
-                        capsize=5, fmt='none', color='black', linewidth=1.5)
+            # A single batch has no between-batch variance.
+            if pd.notna(bar['std']):
+                ax.errorbar(pos, bar['value'], yerr=bar['std'],
+                            capsize=5, fmt='none', color='black', linewidth=1.5)
             
             # Track legend entry
             if bar['label'] not in legend_entries:
@@ -1142,7 +1186,7 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
         all_handles.append(Line2D([0], [0], color='none', label=''))  # Separator
         all_handles.extend(pattern_handles)
     
-    ax.legend(handles=all_handles, loc='best', bbox_to_anchor=(1.01, 1), ncol=1)
+    ax.legend(handles=all_handles, loc='upper left', bbox_to_anchor=(1.01, 1), ncol=1)
     
     # Add grid for better readability
     ax.grid(True, axis='y', alpha=0.3)
@@ -1155,15 +1199,15 @@ def create_bar_plot(metric, algorithms_list, cert_types_list, n, scenarios, rasp
     clean_metric = display_metric.replace(' ', '_').replace('(', '').replace(')', '')
     
     # Create the plots directory if it doesn't exist
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
+    os.makedirs(f'{plots_dir}', exist_ok=True)
     
-    output_file = f'./{plots_dir}/barplot_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}_{scenarios_str}{filtered}.png'
+    output_file = f'{plots_dir}/barplot_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}_{scenarios_str}{filtered}.png'
 
-    plt.savefig(output_file, dpi=300)
+    save(output_file, dpi=300)
     print(f"Plot saved to {output_file}")
     plt.close()
     
-def create_heat_map(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False):
+def create_heat_map(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False, save=plt.savefig):
     """
     Create a heat map visualization of a metric across algorithms and certificate types.
     
@@ -1180,15 +1224,7 @@ def create_heat_map(metric, algorithms_list, cert_types_list, n, scenario, rasp=
         custom_suffix (str): Optional suffix for data and plot directories.
         target_unit (str or None): Target unit for conversion, if any.
     """
-    # Get the absolute path of the script's directory
-    script_directory = os.path.dirname(os.path.realpath(__file__))
-    
-    # Get data and plots directories
-    data_dir_, plots_dir = setup_output_dirs(data_dir,custom_suffix)
-    data_dir_path = os.path.join(script_directory, data_dir_)
-    
-    print(f"Data directory: {data_dir_path}")
-    print(f"Plot directory: {plots_dir}")
+    data_dir_path, plots_dir = plot_paths(data_dir, custom_suffix)
     
     # Create a figure and axis
     fig, ax = plt.subplots(figsize=(12, 8))
@@ -1212,7 +1248,7 @@ def create_heat_map(metric, algorithms_list, cert_types_list, n, scenario, rasp=
     for alg_idx, algorithm in enumerate(algorithms_list):
         for cert_idx, cert_type in enumerate(cert_types_list):
             # Get file patterns
-            patterns = get_file_patterns(algorithm, cert_type, n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, cert_type, n, s, p, scenario, rasp, filtering)
             
             # PKI file pattern
             pki_pattern = patterns['pki']
@@ -1298,15 +1334,15 @@ def create_heat_map(metric, algorithms_list, cert_types_list, n, scenario, rasp=
     clean_metric = display_metric.replace(' ', '_').replace('(', '').replace(')', '')
     
     # Create the directory if it doesn't exist
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
+    os.makedirs(f'{plots_dir}', exist_ok=True)
     
-    output_file = f'./{plots_dir}/heatmap_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}.png'
+    output_file = f'{plots_dir}/heatmap_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}.png'
     
-    plt.savefig(output_file, dpi=300)
+    save(output_file, dpi=300)
     print(f"Plot saved to {output_file}")
     plt.close()
     
-def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, log_scale=True, filtering=False):
+def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, log_scale=True, filtering=False, save=plt.savefig):
     """
     Create box plots to visualize variability in metrics across configurations.
     MODIFIED: Now correctly extracts iteration summary statistics (5 points per config)
@@ -1327,15 +1363,7 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
         log_scale (bool): Whether to use logarithmic scale for y-axis.
         filtering (bool): Whether using filtered data.
     """
-    # Get the absolute path of the script's directory
-    script_directory = os.path.dirname(os.path.realpath(__file__))
-    
-    # Get data and plots directories
-    data_dir_, plots_dir = setup_output_dirs(data_dir,custom_suffix)
-    data_dir_path = os.path.join(script_directory, data_dir_)
-    
-    print(f"Data directory: {data_dir_path}")
-    print(f"Plot directory: {plots_dir}")
+    data_dir_path, plots_dir = plot_paths(data_dir, custom_suffix)
     
     # Create a figure and axis
     fig, ax = plt.subplots(figsize=(14, 8))
@@ -1359,7 +1387,7 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
     for algorithm in algorithms_list:
         for cert_type in cert_types_list:
             # Get file patterns
-            patterns = get_file_patterns(algorithm, cert_type, n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, cert_type, n, s, p, scenario, rasp, filtering)
             
             # PKI file pattern
             pki_pattern = patterns['pki']
@@ -1394,7 +1422,7 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
     # Also get data for PSK and NoSec
     for algorithm in algorithms_list:
         # PSK data
-        patterns = get_file_patterns(algorithm, "", n, s, p, scenario, rasp, filtering)
+        patterns = plot_patterns(data_dir_path, algorithm, "", n, s, p, scenario, rasp, filtering)
         psk_pattern = patterns['psk']
         psk_files = find_files(data_dir_path, psk_pattern)
         
@@ -1420,7 +1448,7 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
                 }
     
     # NoSec data
-    patterns = get_file_patterns("", "", n, s, p, scenario, rasp, filtering)
+    patterns = plot_patterns(data_dir_path, "", "", n, s, p, scenario, rasp, filtering)
     nosec_pattern = patterns['nosec']
     nosec_files = find_files(data_dir_path, nosec_pattern)
     
@@ -1567,8 +1595,9 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
         patch.set_edgecolor('black')
         
     # Plot raw data points with jitter
+    rng = np.random.default_rng(42)
     for pos, data, color in zip(positions, box_data, box_colors):
-        jitter = np.random.normal(0, box_width * 0.2, size=len(data))
+        jitter = rng.normal(0, box_width * 0.2, size=len(data))
         ax.scatter(pos + jitter, data, color=color, alpha=0.75, edgecolors='k', linewidths=0.5, s=30)
         
     # Add vertical dashed lines between algorithm groups
@@ -1608,9 +1637,9 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
         handles.append(Patch(facecolor=cert_colors[cert_type], alpha=0.7))
         legend_labels.append(f"PKI ({cert_type})")
     
-    # Add PSK to legend
-    handles.append(Patch(facecolor=security_mode_colors['psk'], alpha=0.7))
-    legend_labels.append("PSK")
+    if any(data["cert_type"] == "PSK" for data in raw_data_dict.values()):
+        handles.append(Patch(facecolor=security_mode_colors['psk'], alpha=0.7))
+        legend_labels.append("PSK")
     
     # Add NoSec to legend if available
     if "NoSec" in [data['cert_type'] for data in raw_data_dict.values()]:
@@ -1618,7 +1647,7 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
         legend_labels.append("NoSec")
     
     # Add the legend
-    ax.legend(handles, legend_labels, loc='best', bbox_to_anchor=(1.01, 1))
+    ax.legend(handles, legend_labels, loc='upper left', bbox_to_anchor=(1.01, 1))
     
     # Improve layout
     plt.tight_layout()
@@ -1629,22 +1658,16 @@ def create_box_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=
     clean_metric = display_metric.replace(' ', '_').replace('(', '').replace(')', '')
     
     # Create the directory if it doesn't exist
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
+    os.makedirs(f'{plots_dir}', exist_ok=True)
     
-    output_file = f'./{plots_dir}/boxplot_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
+    output_file = f'{plots_dir}/boxplot_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
     
-    plt.savefig(output_file)
+    save(output_file)
     print(f"Plot saved to {output_file}")
     
-    # Analyze and save outliers with updated function for iteration data
-    outlier_results = analyze_and_save_outliers(
-        box_data, 
-        metric, 
-        scenario, 
-        plots_dir,
-        n=n
-    )
-    
+    if not isinstance(data_dir, PlotSource):
+        analyze_and_save_outliers(box_data, metric, scenario, plots_dir, n=n)
+
     plt.close()
     
 def analyze_and_save_outliers(box_data, metric_name, scenario, plots_dir, n=None, multiplier=5.0):
@@ -1762,10 +1785,10 @@ def analyze_and_save_outliers(box_data, metric_name, scenario, plots_dir, n=None
     # Generate filename
     clean_metric = metric_name.replace(' ', '_').replace('(', '').replace(')', '')
     filename = f"outliers_iterations_{clean_metric}{scenario_file_suffix(scenario)}_magnitude{multiplier}x.csv"
-    filepath = f"./{plots_dir}/{filename}"
+    filepath = f"{plots_dir}/{filename}"
     
     # Ensure directory exists
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
+    os.makedirs(f'{plots_dir}', exist_ok=True)
     
     # Save CSV
     df.to_csv(filepath, index=False)
@@ -1773,7 +1796,7 @@ def analyze_and_save_outliers(box_data, metric_name, scenario, plots_dir, n=None
     
     return outlier_summary
     
-def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False):
+def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n, scenario, rasp=False, s=None, p=None, data_dir='../benchmark/data', custom_suffix=None, target_unit=None, filtering=False, save=plt.savefig):
     """
     Create candlestick-style plots for discrete metrics showing min-max range with mode.
     Improved version with:
@@ -1793,15 +1816,7 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
         custom_suffix (str): Optional suffix for data and plot directories.
         target_unit (str or None): Target unit for conversion, if any.
     """
-    # Get the absolute path of the script's directory
-    script_directory = os.path.dirname(os.path.realpath(__file__))
-    
-    # Get data and plots directories
-    data_dir_, plots_dir = setup_output_dirs(data_dir,custom_suffix)
-    data_dir_path = os.path.join(script_directory, data_dir_)
-    
-    print(f"Data directory: {data_dir_path}")
-    print(f"Plot directory: {plots_dir}")
+    data_dir_path, plots_dir = plot_paths(data_dir, custom_suffix)
     
     # Create a figure
     fig, ax = plt.subplots(figsize=(16, 10))
@@ -1812,12 +1827,14 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
     # Define signature families and line styles
     sig_families = {
         'Classical': ['RSA_2048', 'EC_P256', 'EC_ED25519'],
+        'ML-DSA': ['ML_DSA_44', 'ML_DSA_65', 'ML_DSA_87'],
         'DILITHIUM': ['DILITHIUM_LEVEL2', 'DILITHIUM_LEVEL3', 'DILITHIUM_LEVEL5'],
         'FALCON': ['FALCON_LEVEL1', 'FALCON_LEVEL5']
     }
     
     family_line_styles = {
         'Classical': '-',
+        'ML-DSA': ':',
         'DILITHIUM': '--',
         'FALCON': '-.'
     }
@@ -1857,7 +1874,7 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
         
         # First: PKI certificates in the order they were specified
         for cert_idx, cert_type in enumerate(cert_types_list):
-            patterns = get_file_patterns(algorithm, cert_type, n, s, p, scenario, rasp, filtering)
+            patterns = plot_patterns(data_dir_path, algorithm, cert_type, n, s, p, scenario, rasp, filtering)
             pki_pattern = patterns['pki']
             pki_files = find_files(data_dir_path, pki_pattern)
             
@@ -1884,7 +1901,7 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
                     all_values.extend([data.get('min', 0), data.get('max', 0), data.get('mode', 0)])
         
         # Then: PSK for this algorithm
-        patterns = get_file_patterns(algorithm, "", n, s, p, scenario, rasp, filtering)
+        patterns = plot_patterns(data_dir_path, algorithm, "", n, s, p, scenario, rasp, filtering)
         psk_pattern = patterns['psk']
         psk_files = find_files(data_dir_path, psk_pattern)
         
@@ -1907,7 +1924,7 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
                 all_values.extend([data.get('min', 0), data.get('max', 0), data.get('mode', 0)])
     
     # Finally: NoSec (positioned after all algorithm groups)
-    patterns = get_file_patterns("", "", n, s, p, scenario, rasp, filtering)
+    patterns = plot_patterns(data_dir_path, "", "", n, s, p, scenario, rasp, filtering)
     nosec_pattern = patterns['nosec']
     nosec_files = find_files(data_dir_path, nosec_pattern)
     
@@ -2051,14 +2068,10 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
     for cert_type in cert_types_list:
         cert_legend_items[f"PKI ({cert_type})"] = cert_colors[cert_type]
     
-    # Add PSK and NoSec
-    cert_legend_items['PSK'] = security_mode_colors['psk'] 
-    cert_legend_items['NoSec'] = security_mode_colors['nosec']
-    
-    # Create line style legend items
-    line_style_legend_items = {}
-    for family, style in family_line_styles.items():
-        line_style_legend_items[family] = style
+    present = {item['cert_type'] for item in plot_data}
+    for mode in ('PSK', 'NoSec'):
+        if mode in present:
+            cert_legend_items[mode] = security_mode_colors[mode.lower()]
     
     # Create handles for certificate types (colored patches)
     cert_handles = [Patch(facecolor=color, label=label) for label, color in cert_legend_items.items()]
@@ -2066,7 +2079,8 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
     # Create handles for family line styles
     line_style_handles = []
     for family, style in family_line_styles.items():
-        line_style_handles.append(Line2D([0], [0], color='black', linestyle=style, label=family))
+        if present.intersection(sig_families[family]):
+            line_style_handles.append(Line2D([0], [0], color='black', linestyle=style, label=family))
     
     # Add the mode point to legend
     mode_handle = Line2D([0], [0], marker='o', color='gray', label='Mode', 
@@ -2076,7 +2090,7 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
     all_handles = cert_handles + [Line2D([0], [0], color='none', label='')] + line_style_handles + [mode_handle]
     
     # Create legend
-    ax.legend(handles=all_handles, loc='best', bbox_to_anchor=(1.01, 1), ncol=1)
+    ax.legend(handles=all_handles, loc='upper left', bbox_to_anchor=(1.01, 1), ncol=1)
     
     # Add grid
     ax.grid(True, alpha=0.3, axis='both')
@@ -2086,11 +2100,11 @@ def create_discrete_candlestick_plot(metric, algorithms_list, cert_types_list, n
     # Use the display metric name for the output filename
     display_metric = get_display_metric_label(metric, target_unit)
     clean_metric = display_metric.replace(' ', '_').replace('(', '').replace(')', '')
-    os.makedirs(f'./{plots_dir}', exist_ok=True)
-    output_file = f'./{plots_dir}/candlestick_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
+    os.makedirs(f'{plots_dir}', exist_ok=True)
+    output_file = f'{plots_dir}/candlestick_{protocol_slug}_{rasp_prefix}_{clean_metric}_n{n}{s_suffix}{p_suffix}{scenario_suffix}{filtered}.png'
     
     plt.tight_layout(rect=[0, 0.02, 0.95, 0.98])
-    plt.savefig(output_file, bbox_inches='tight')
+    save(output_file, bbox_inches='tight')
     print(f"Plot saved to {output_file}")
     plt.close()
     
@@ -2105,6 +2119,7 @@ def parse_args():
     # Pure PQC, Classical ECDH, and Hybrid variants
     default_algorithms = ",".join([
         # Pure PQ KEMs
+        "HQC_1", "HQC_3", "HQC_5", "FRODOKEM_640_SHAKE",
         "ML_KEM_512", "ML_KEM_768", "ML_KEM_1024", "X25519MLKEM768",
         "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "P-256", "P-384", "P-521",
         "KYBER_LEVEL1", "KYBER_LEVEL3", "KYBER_LEVEL5",
@@ -2214,6 +2229,71 @@ def main():
             target_unit=target_unit, filtering=args.filtered
         )
 
+def classic_batch():
+    """Render the original plot families for a single aggregate directory."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark"))
+    from results import parse_name
+
+    parser = argparse.ArgumentParser(description=classic_batch.__doc__)
+    parser.add_argument("--classic", type=Path, required=True, metavar="AGGREGATED_SESSION")
+    parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument("--scenarios", default="A,B,C,pub,sub")
+    args = parser.parse_args()
+    selected = args.scenarios.split(",")
+    groups = {}
+    folder = args.classic.resolve()
+    for path in sorted(folder.glob("udp*.csv")):
+        if path.stem.endswith("_filtered"):
+            continue
+        spec = parse_name(path)
+        case = spec["scenario"]
+        if case in selected:
+            shape = tuple(spec[k] for k in ("protocol", "n", "rasp", "seconds", "parallel", "example"))
+            groups.setdefault(shape, []).append((path, spec))
+    if not groups:
+        parser.error("No matching aggregate CSVs")
+    if len(groups) != 1 or next(iter(groups))[-1]:
+        parser.error("Use a single workload layout. Use the raw-session report for example_data.")
+    (_, n, rasp, seconds, parallel, _), files = next(iter(groups.items()))
+    if len({bool(s["auth"]) for _, s in files if s["mode"] == "pki"}) > 1:
+        parser.error("Choose one client authentication setting")
+    algorithms = sorted({s["group"] for _, s in files if s["group"]})
+    certs = sorted({s["cert"] for _, s in files if s["cert"]})
+    scenarios = [c for c in selected if any(s["scenario"] == c for _, s in files)]
+    configure_style()
+    os.environ["BENCH_PLOTS_DIR"] = str(args.output.resolve())
+    options = dict(rasp=bool(rasp), s=seconds, p=parallel, data_dir=str(folder.parent.parent),
+                   custom_suffix=folder.name)
+    if infer_session_protocol(folder.name):
+        options["data_dir"] = str(folder.parents[2])
+    if Path(setup_output_dirs(options["data_dir"], folder.name)[0]) != folder:
+        parser.error("Expected aggregated/[protocol/]SESSION directory")
+    columns = ["duration", "Energy (Wh)", "Power (W)", "Max Power (W)", "cpu_cycles"]
+    for metric in columns:
+        unit = {"duration": "ms", "Energy (Wh)": "mWh"}.get(metric)
+        # Older datasets often use zero to signal unavailable counters.
+        measurements = [(s["scenario"], read_csv(path, metric, n)[0]) for path, s in files]
+        active = [c for c in scenarios if any(case == c and pd.notna(v) and v > 0
+                                              for case, v in measurements)]
+        if active:
+            create_bar_plot(metric, algorithms, certs, n, active, target_unit=unit, **options)
+        if metric in ("duration", "cpu_cycles"):
+            for case in active:
+                params = (metric, algorithms, certs, n, case)
+                create_scatter_plot(*params, target_unit=unit, **options)
+                if algorithms and certs:
+                    create_heat_map(*params, target_unit=unit, **options)
+                if any(len(extract_iteration_summaries(path, metric)) > 1
+                       for path, spec in files if spec["scenario"] == case):
+                    create_box_plot(*params, target_unit=unit, log_scale=False, **options)
+    for case in scenarios:
+        for metric in ("total_bytes", "total_frames"):
+            create_discrete_candlestick_plot(metric, algorithms, certs, n, case, **options)
+    plt.close("all")
+
+
 if __name__ == "__main__":
-    main()
-    
+    if sys.argv[1:2] == ["--classic"]:
+        classic_batch()
+    else:
+        main()

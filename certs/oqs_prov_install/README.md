@@ -9,7 +9,7 @@ openssl version
 openssl list -providers
 ```
 
-The installer builds OpenSSL 3.6.5 in `.deps/openssl-local`, liboqs 0.17.0 in `.deps/local`, and the oqs-provider module in `oqs-provider/build/lib`. The provider uses commit `4e35abd` because release 0.12.0 uses outdated liboqs identifiers for SNOVA and MQOM. OpenSSL supplies ML-DSA and the provider supplies Falcon. When wolfSSL has already been installed, this also builds the optional liboqs ML-KEM adapter. The provider is only used for certificates.
+The installer builds OpenSSL 3.6.5 in `.deps/openssl-local`, liboqs 0.17.0 in `.deps/local`, and the oqs-provider module in `oqs-provider/build/lib`. The provider uses commit `9b60faa` because release 0.12.0 uses outdated liboqs identifiers for SNOVA and MQOM. OpenSSL supplies ML-DSA and the provider supplies Falcon. When wolfSSL has already been installed, this also builds the optional liboqs ML-KEM adapter. The provider is only used for certificates.
 
 The generation and test scripts load the environment automatically. The source command above is only needed for interactive use. It affects the current shell. No system configuration changes are required.
 

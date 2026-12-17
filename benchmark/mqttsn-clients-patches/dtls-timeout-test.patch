@@ -1,0 +1,110 @@
+--- a/tests/test_mqtt_tls_host.c
++++ b/tests/test_mqtt_tls_host.c
+@@ -356,6 +356,92 @@
+         tls_test_setup_client);
+ }
+ 
++#if defined(WOLFSSL_DTLS) && !defined(WOLFMQTT_NONBLOCK)
++typedef struct DtlsTestNet {
++    int reads;
++    int first_wait;
++    int hellos;
++} DtlsTestNet;
++
++static int dtls_test_read(void* context, byte* buf, int len, int timeout_ms)
++{
++    DtlsTestNet* net = (DtlsTestNet*)context;
++    (void)buf;
++    (void)len;
++
++    /* Simulate one expired wait, then stop the handshake. */
++    if (net->reads++ == 0) {
++        net->first_wait = timeout_ms;
++        return MQTT_CODE_ERROR_TIMEOUT;
++    }
++    return MQTT_CODE_ERROR_NETWORK;
++}
++
++static int dtls_test_write(void* context, const byte* buf, int len,
++    int timeout_ms)
++{
++    DtlsTestNet* net = (DtlsTestNet*)context;
++    (void)timeout_ms;
++
++    /* RFC 6347 sections 4.1 and 4.2.2, handshake record and ClientHello. */
++    if (len > 13 && buf[0] == 22 && buf[13] == 1)
++        net->hellos++;
++    return len;
++}
++
++static int dtls_test_disconnect(void* context)
++{
++    (void)context;
++    return MQTT_CODE_SUCCESS;
++}
++
++static int dtls_test_setup(MqttClient* client)
++{
++    client->tls.ctx = wolfSSL_CTX_new(wolfDTLSv1_2_client_method());
++    if (client->tls.ctx == NULL)
++        return WOLFSSL_FAILURE;
++    client->tls.ssl = wolfSSL_new(client->tls.ctx);
++    if (client->tls.ssl == NULL)
++        return WOLFSSL_FAILURE;
++    return wolfSSL_dtls_set_timeout_init(client->tls.ssl, 2);
++}
++
++static int dtls_test_timeout(int command_ms, int wait_ms, int hellos,
++    int expected)
++{
++    MqttClient client;
++    MqttNet net;
++    DtlsTestNet io;
++    byte tx[256], rx[256];
++    int rc;
++
++    XMEMSET(&io, 0, sizeof(io));
++    XMEMSET(&client, 0, sizeof(client));
++    XMEMSET(&net, 0, sizeof(net));
++    net.context = &io;
++    net.connect = tls_test_connect;
++    net.read = dtls_test_read;
++    net.write = dtls_test_write;
++    net.disconnect = dtls_test_disconnect;
++    rc = MqttClient_Init(&client, &net, NULL, tx, sizeof(tx), rx, sizeof(rx),
++        command_ms);
++    if (rc != MQTT_CODE_SUCCESS)
++        return 1;
++    rc = MqttClient_NetConnect(&client, "example.com", 8883, 3000, 1,
++        dtls_test_setup);
++    if (rc == MQTT_CODE_CONTINUE)
++        MqttClient_NetDisconnect(&client);
++    MqttClient_DeInit(&client);
++    if (rc != expected || io.first_wait != wait_ms ||
++            io.hellos != hellos) {
++        PRINTF("DTLS timeout: rc=%d, wait=%d ms, hellos=%d", rc,
++            io.first_wait, io.hellos);
++        return 1;
++    }
++    return 0;
++}
++#endif
++
+ int main(void)
+ {
+     int rc;
+@@ -363,6 +449,14 @@
+     if (wolfSSL_Init() != WOLFSSL_SUCCESS) {
+         return 1;
+     }
++#if defined(WOLFSSL_DTLS) && !defined(WOLFMQTT_NONBLOCK)
++    /* A shorter application wait must not expire the DTLS flight timer. */
++    if (dtls_test_timeout(250, 250, 1, MQTT_CODE_CONTINUE) ||
++            dtls_test_timeout(30000, 2000, 2, MQTT_CODE_ERROR_TLS_CONNECT)) {
++        (void)wolfSSL_Cleanup();
++        return 1;
++    }
++#endif
+     rc = tls_test_host("other.example.com", NULL, 0,
+         MQTT_CODE_ERROR_TLS_CONNECT);
+     if (rc == 0) {

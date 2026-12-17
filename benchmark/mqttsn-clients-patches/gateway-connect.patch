@@ -1,0 +1,201 @@
+diff --git a/MQTTSNGateway/src/MQTTSNGWClient.cpp b/MQTTSNGateway/src/MQTTSNGWClient.cpp
+index 8763b57..18dd626 100644
+--- a/MQTTSNGateway/src/MQTTSNGWClient.cpp
++++ b/MQTTSNGateway/src/MQTTSNGWClient.cpp
+@@ -222,8 +222,26 @@ bool Client::erasable(void)
+     return _sessionStatus && !_hasPredefTopic && _forwarder == nullptr;
+ }
+ 
++// MQTT-SN 1.2 section 6.13. CONNECT has no message ID or DUP bit.
++// Match only consecutive identical requests on one live DTLS association.
++bool Client::repeatedConnect(MQTTSNPacket* packet)
++{
++    if (!packet->association())
++        return false;
++    const char* data = reinterpret_cast<const char*>(packet->getPacketData());
++    const size_t size = packet->getPacketLength();
++    if (_connectAssociation == packet->association() && _connectRequest.compare(0, std::string::npos, data, size) == 0)
++        return true;
++    _connectAssociation = packet->association();
++    _connectRequest.assign(data, size);
++    return false;
++}
++
+ void Client::updateStatus(MQTTSNPacket* packet)
+ {
++    if (packet->getType() != MQTTSN_CONNECT)
++        _connectAssociation = 0;
++
+     if (((_status == Cstat_Disconnected) || (_status == Cstat_Lost)) && packet->getType() == MQTTSN_CONNECT)
+     {
+         setKeepAlive(packet);
+diff --git a/MQTTSNGateway/src/MQTTSNGWClient.h b/MQTTSNGateway/src/MQTTSNGWClient.h
+index 136d558..249451c 100644
+--- a/MQTTSNGateway/src/MQTTSNGWClient.h
++++ b/MQTTSNGateway/src/MQTTSNGWClient.h
+@@ -203,6 +203,7 @@ public:
+     void setWaitedSubTopicId(uint16_t msgId, uint16_t topicId, MQTTSN_topicid* topic);
+ 
+     bool checkTimeover(void);
++    bool repeatedConnect(MQTTSNPacket* packet);
+     void updateStatus(MQTTSNPacket*);
+     void updateStatus(ClientStatus);
+     void connectSended(void);
+@@ -285,6 +286,8 @@ private:
+     Timer _keepAliveTimer;
+     uint32_t _keepAliveMsec;
+ 
++    uint64_t _connectAssociation = 0;
++    std::string _connectRequest;
+     ClientStatus _status;
+     bool _waitWillMsgFlg;
+ 
+diff --git a/MQTTSNGateway/src/MQTTSNGWConnectionHandler.cpp b/MQTTSNGateway/src/MQTTSNGWConnectionHandler.cpp
+index da14a0d..4050e8e 100644
+--- a/MQTTSNGateway/src/MQTTSNGWConnectionHandler.cpp
++++ b/MQTTSNGateway/src/MQTTSNGWConnectionHandler.cpp
+@@ -74,8 +74,14 @@ void MQTTSNConnectionHandler::handleConnect(Client* client, MQTTSNPacket* packet
+         return;
+     }
+ 
+-    /* return CONNACK when the client is sleeping */
+-    if (client->isSleep() || client->isAwake())
++    // A delayed CONNACK can cross a CONNECT retry. Reopening the broker
++    // session here would invalidate the REGISTER already in flight.
++    const bool retry = client->repeatedConnect(packet) && !data.willFlag && !client->isAdapter();
++    if (retry && client->isConnecting())
++        return;
++
++    const bool replay = retry && client->isActive();
++    if (replay || client->isSleep() || client->isAwake())
+     {
+         MQTTSNPacket* packet = new MQTTSNPacket();
+         packet->setCONNACK(MQTTSN_RC_ACCEPTED);
+@@ -83,7 +89,8 @@ void MQTTSNConnectionHandler::handleConnect(Client* client, MQTTSNPacket* packet
+         ev->setClientSendEvent(client, packet);
+         _gateway->getClientSendQue()->post(ev);
+ 
+-        sendStoredPublish(client);
++        if (!replay)
++            sendStoredPublish(client);
+         return;
+     }
+ 
+diff --git a/MQTTSNGateway/src/MQTTSNGWPacket.cpp b/MQTTSNGateway/src/MQTTSNGWPacket.cpp
+index 94a50cf..efd29fd 100644
+--- a/MQTTSNGateway/src/MQTTSNGWPacket.cpp
++++ b/MQTTSNGateway/src/MQTTSNGWPacket.cpp
+@@ -96,6 +96,9 @@ int MQTTSNPacket::recv(SensorNetwork* network)
+ {
+     uint8_t buf[MQTTSNGW_MAX_PACKET_SIZE];
+     int len = network->read((uint8_t*) buf, MQTTSNGW_MAX_PACKET_SIZE);
++#ifdef MQTTSNGW_DTLS_ASSOCIATION
++    _association = network->senderAssociation();
++#endif
+     if (len > 1)
+     {
+         len = desirialize(buf, len);
+diff --git a/MQTTSNGateway/src/MQTTSNGWPacket.h b/MQTTSNGateway/src/MQTTSNGWPacket.h
+index 3d213d0..c194636 100644
+--- a/MQTTSNGateway/src/MQTTSNGWPacket.h
++++ b/MQTTSNGateway/src/MQTTSNGWPacket.h
+@@ -36,6 +36,7 @@ public:
+     int serialize(uint8_t* buf);
+     int desirialize(unsigned char* buf, unsigned short len);
+     int getType(void);
++    uint64_t association() const { return _association; }
+     unsigned char* getPacketData(void);
+     int getPacketLength(void);
+     const char* getName();
+@@ -96,6 +97,7 @@ public:
+     char* print(char* buf);
+ 
+ private:
++    uint64_t _association = 0;
+     unsigned char* _buf;    // Ptr to a packet data
+     int _bufLen; // length of the packet data
+ };
+diff --git a/shared/wolfssl/dtls/SensorNetwork.cpp b/shared/wolfssl/dtls/SensorNetwork.cpp
+index eeae76a..cfe08ae 100644
+--- a/shared/wolfssl/dtls/SensorNetwork.cpp
++++ b/shared/wolfssl/dtls/SensorNetwork.cpp
+@@ -439,6 +439,7 @@ void Connections::close(int index)
+ 
+     int sock = _pollfds[idx].fd;
+     WOLFSSL *ssl = _ssls[idx];
++    _associations.erase(_associations.begin() + index);
+     int last = _numfds - 1;
+ 
+     for (; idx < last; idx++)
+@@ -481,6 +482,7 @@ int Connections::addClientSSL(WOLFSSL *ssl, int sock)
+     _pollfds[_numfds].fd = sock;
+     _pollfds[_numfds].events = POLLIN;
+     _ssls[_numfds] = ssl;
++    _associations.push_back(++_nextAssociation);
+     int rc = _numfds - POLL_SSL;
+     _numfds++;
+     _mutex.unlock();
+@@ -739,6 +741,7 @@ int SensorNetwork::acceptClient()
+ 
+ int SensorNetwork::read(uint8_t *buf, uint16_t bufLen)
+ {
++    _senderAssociation = 0;
+     const int count = _conns->poll(6000);
+     if (count <= 0)
+         return count;
+@@ -781,6 +784,7 @@ int SensorNetwork::read(uint8_t *buf, uint16_t bufLen)
+         }
+         client.cpyAddr(&_senderAddr);
+         _senderAddr.setIndex(i);
++        _senderAssociation = _conns->association(i);
+         return n;
+     }
+     return 0;
+diff --git a/shared/wolfssl/dtls/SensorNetwork.h b/shared/wolfssl/dtls/SensorNetwork.h
+index 028ef26..309c8ae 100644
+--- a/shared/wolfssl/dtls/SensorNetwork.h
++++ b/shared/wolfssl/dtls/SensorNetwork.h
+@@ -26,6 +26,9 @@
+ #include <wolfssl/wolfcrypt/settings.h>
+ #include <wolfssl/openssl/ssl.h>
+ #include <string>
++#include <vector>
++
++#define MQTTSNGW_DTLS_ASSOCIATION
+ #include <poll.h>
+ 
+ using namespace std;
+@@ -99,6 +102,7 @@ public:
+     int getNumOfClients(void);
+     bool hasClient(SensorNetAddress *client);
+     WOLFSSL* getClientSSL(int index);
++    uint64_t association(int index) const { return _associations.at(index); }
+     int getEventClient(int index);
+     int getSockClient(int index);
+     int getSockMulticast(void);
+@@ -109,6 +113,9 @@ public:
+ private:
+     pollfd *_pollfds;
+     WOLFSSL **_ssls;
++    // Poll indices and peer addresses can both be reused after a reconnect.
++    uint64_t _nextAssociation = 0;
++    std::vector<uint64_t> _associations;
+     int _maxfds;
+     int _numfds;
+     Mutex _mutex;
+@@ -130,6 +137,7 @@ public:
+     void initialize(void);
+     const char* getDescription(void);
+     SensorNetAddress* getSenderAddress(void);
++    uint64_t senderAssociation() const { return _senderAssociation; }
+     Connections* getConnections(void);
+     void close();
+ 
+@@ -143,6 +151,7 @@ private:
+ 
+     Mutex _mutex;
+     SensorNetAddress _senderAddr;
++    uint64_t _senderAssociation = 0;
+     SensorNetAddress _multicastAddr;
+     SensorNetAddress _unicastAddr;
+     string _description;

@@ -17,7 +17,7 @@ The server wrapper renders `gateway.conf` in a private temporary directory. It s
 
 ## Installation
 
-Run `./scripts/install_paho_mqttsn_gateway.sh both` after installing wolfSSL. The previous installer modified tracked gateway files. If upgrading a patched checkout, move the entire `paho-mqttsn-gateway` directory to a backup location first. The new installer preserves local changes and applies no patches.
+Run `./scripts/install_paho_mqttsn_gateway.sh both` after installing wolfSSL. The installer accepts a clean pinned checkout or the exact [CONNECT retry patch](../mqttsn-clients-patches/gateway-connect.patch) and stops if other tracked edits are present. It applies the patch before building. Rebuild on the gateway host as well when running remotely.
 
 The installer copies `gateway.conf` and `clients.conf`, sets the default groups from [groups.sh](../groups.sh) and passes the [application context hook](../oqs/mqttsn-context.cpp) to CMake. Native runs leave wolfCrypt in control. The ML-KEM comparison registers a liboqs callback. For [experimental groups](../../README.md#experimental-dtls-groups), the runner sets `MQTTSN_DTLS_GROUPS` on the gateway process. Both peers need the experimental wolfSSL build.
 

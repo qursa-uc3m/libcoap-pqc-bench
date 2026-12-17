@@ -10,7 +10,9 @@ case "${1:-both}" in
 esac
 dir="$REPO_ROOT/paho-mqttsn-gateway"
 revision=8a7bb20674d48dec1838777bb410ddb86d46bc30
-if [[ -e "$dir/.git" ]] && ! git -C "$dir" diff --quiet HEAD --; then
+patch="$REPO_ROOT/benchmark/mqttsn-clients-patches/gateway-connect.patch"
+if [[ -e "$dir/.git" ]] && ! git -C "$dir" diff --quiet HEAD -- &&
+   ! git -C "$dir" diff HEAD -- | cmp -s - "$patch"; then
     echo "Gateway checkout contains local changes or legacy patches. Move it aside before rebuilding." >&2
     exit 1
 fi
@@ -19,6 +21,8 @@ if [[ $(git -C "$dir" rev-parse HEAD) != "$revision" ]]; then
     echo "Expected gateway revision $revision" >&2
     exit 1
 fi
+
+apply_benchmark_patch "$dir" "$patch"
 
 build_gateway() {
     local transport=$1 build="$dir/build.gateway.$1" name binary output

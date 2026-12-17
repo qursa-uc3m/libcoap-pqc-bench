@@ -62,15 +62,28 @@ class Pipeline(unittest.TestCase):
                 network("unused", 5683, set())
 
     def test_no_silent_fallback(self):
-        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="liboqs")
+        args = SimpleNamespace(protocol="coap", n=1, sec_mode="pki", pki=True, backend="liboqs")
         (self.root / "client.log").write_text("Negotiated DTLSv1.3 group ML_KEM_768\n")
         (self.root / "server.log").touch()
         for group in ["X25519", "ML_KEM_768"]:
             with self.assertRaises(RuntimeError):
                 verify(args, self.root, group)
 
+    def test_gateway_must_confirm_client_negotiations(self):
+        args = SimpleNamespace(protocol="mqttsn", n=2, sec_mode="pki", pki=True, backend="native")
+        group = "ML_KEM_768"
+        (self.root / "client.log").write_text(f"Negotiated DTLSv1.3 group {group}\n" * 2)
+        server = self.root / "server.log"
+        marker = f"DTLS accepted version=DTLSv1.3 group={group} cipher=example\n"
+        for second in ("", marker.replace(group, "X25519"), marker.replace("1.3", "1.2")):
+            server.write_text(marker + second)
+            with self.assertRaisesRegex(RuntimeError, "gateway negotiations"):
+                verify(args, self.root, group)
+        server.write_text(marker * 2)
+        self.assertEqual(verify(args, self.root, group), group)
+
     def test_backend_and_kem_must_match_at_both_ends(self):
-        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="liboqs")
+        args = SimpleNamespace(protocol="coap", n=1, sec_mode="pki", pki=True, backend="liboqs")
         client = self.root / "client.log"
         server = self.root / "server.log"
         for group, size in [("ML_KEM_768", 768), ("X25519MLKEM768", 768),
@@ -108,7 +121,7 @@ class Pipeline(unittest.TestCase):
             check_groups_build(self.root)
 
     def test_experimental_group_needs_matching_liboqs_operations(self):
-        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="oqs-experimental")
+        args = SimpleNamespace(protocol="coap", n=1, sec_mode="pki", pki=True, backend="oqs-experimental")
         for group, kem in EXPERIMENTAL_KEMS.items():
             client = self.root / "client.log"
             server = self.root / "server.log"
@@ -124,7 +137,7 @@ class Pipeline(unittest.TestCase):
                 verify(args, self.root, group)
 
     def test_native_rejects_adapter_activity(self):
-        args = SimpleNamespace(n=1, sec_mode="pki", pki=True, backend="native")
+        args = SimpleNamespace(protocol="coap", n=1, sec_mode="pki", pki=True, backend="native")
         group = "ML_KEM_512"
         (self.root / "client.log").write_text(f"Negotiated DTLSv1.3 group {group}\n")
         server = self.root / "server.log"

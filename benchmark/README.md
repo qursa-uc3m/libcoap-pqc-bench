@@ -40,7 +40,7 @@ Each MQTT-SN role includes setup and disconnect. The QoS 0 publisher retains the
 # Compare MQTT-SN 1.2 clients with the same block order and QoS 1
 for stack in paho wolfmqtt; do
   ./benchmark/run_benchmarks.sh -protocol mqttsn -mqttsn-client "$stack" -n 2 \
-    -scenarios pub,sub -qos 1 -seed 41 -security pki,nosec -iterations 1 -report -y
+    -scenarios pub,sub -qos 1 -mqttsn-retry-ms 2000 -deadline 8 -seed 41 -security pki,nosec -iterations 1 -report -y
 done
 
 # Concurrent publisher and subscriber batches on the Raspberry Pi gateway
@@ -56,6 +56,7 @@ Use `./benchmark/run_benchmarks.sh --help` for the full list and [supported algo
 |---|---|
 | `-n N` | Required number of clients per run |
 | `-protocol coap` or `-protocol mqttsn` | CoAP is the default |
+| `-mqttsn-retry-ms MS` | MQTT-SN response timer in milliseconds. Use 1–60000 for up to three resends within the session deadline. Default 0 preserves single-send application requests. [Loss tests and interpretation](METHODOLOGY.md#mqtt-sn-retransmissions) |
 | `-mqttsn-client paho` or `-mqttsn-client wolfmqtt` | MQTT-SN 1.2 client implementation. Defaults to Paho. |
 | `-security` | Defaults to `pki,psk,nosec` for CoAP and `pki,nosec` for MQTT-SN. Specify `pki,nosec` to skip PSK setup. |
 | `-scenarios` | Defaults to `A,B,C` or `pub,sub` |
@@ -77,9 +78,12 @@ Use `./benchmark/run_benchmarks.sh --help` for the full list and [supported algo
 | `-network NAME` | Check a named profile or supply a custom label. Without a label the suite attempts detection. |
 | `-pause N` | Seconds between runs, with an extra pause for async or failed runs |
 | `-report` | Report all attempts and plot complete batches |
+| `-comprehensive` | Include `-report` plus the [scenario gallery, PDF and comparison tables](../libcoap-plots/README.md#comprehensive-analysis) |
 | `-v` and `-y` | Print individual logs and skip the confirmation prompt, respectively |
 
 To test [emulated networks](../network_emulation/README.md), configure the VM before launching the benchmark. Confirm the network settings with `./network_emulation/net_config.sh --remote show`. Keep the network constant within a session.
+
+Local CodeCarbon runs need at least ten seconds of active batch time for a valid energy window. Use enough work to sustain that duration. For a paced workload, `TIMING_CLIENT_POLL` sets the gap in seconds between sequential clients. The session metadata records this gap. It contributes to batch time and energy and stays outside individual client timings. See the [energy guide](energy/README.md) for the matched idle window and sampling checks.
 
 ## Inspect results
 

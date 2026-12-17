@@ -37,7 +37,7 @@ def client_result(folder, secure, messages):
                exit_status=status, timeout=status == 124, success=status == 0,
                handshake_started=bool(started) if secure else None,
                handshake_ok=bool(ready) if secure else None, operations=len(ops),
-               events_ns=dict(events))
+               mqttsn_retries=len(events.get("mqttsn_retry", ())), events_ns=dict(events))
     if ready:
         row["handshake_ms"] = (ready[0] - started[0]) / 1e6
     if events["connack"]:

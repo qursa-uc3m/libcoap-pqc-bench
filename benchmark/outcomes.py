@@ -4,8 +4,15 @@ from statistics import median
 
 import pandas as pd
 
+FINGERPRINT = (
+    "binary_sha256", "client_sha256", "wolfssl_sha256", "client_wolfssl_sha256",
+    "adapter_sha256", "client_adapter_sha256", "mqttsn_library_sha256", "gateway_wakeup", "messages",
+    "resource", "host", "energy", "qos", "machine", "deadline", "dtls_trace", "mqttsn_retry_ms",
+)
 
-def write_outcomes(session, attempts, n, out):
+
+def collect_outcomes(session, attempts, n):
+    """Validate attempt records once for both the CSV and graphical reports."""
     batches, clients = [], []
     keys = ["mode", "group", "cert", "resource", "confirm", "backend"]
     identity = {}
@@ -13,7 +20,7 @@ def write_outcomes(session, attempts, n, out):
     for trial in attempts.fillna("").to_dict("records"):
         folder = session / f"iter_{trial['iteration']}"
         path = folder / trial["outcome"]
-        batch = dict(trial, observed=False)
+        batch = dict(trial, observed=False, _fingerprint=None)
         batches.append(batch)
         if not path.is_file():
             if trial["exit_status"] == 0:
@@ -25,13 +32,11 @@ def write_outcomes(session, attempts, n, out):
                 or data["group"] != trial["group"] or data["backend"] != trial["backend"]
                 or (data["certificate"] or "") != trial["cert"]):
             raise ValueError(f"Invalid client set or configuration in {path}")
-        fingerprint = tuple(data.get(k) for k in (
-            "binary_sha256", "client_sha256", "wolfssl_sha256", "client_wolfssl_sha256",
-            "adapter_sha256", "client_adapter_sha256", "mqttsn_library_sha256", "gateway_wakeup", "messages",
-            "resource", "host", "energy", "qos", "machine", "deadline", "dtls_trace"))
+        fingerprint = tuple(data.get(k) for k in FINGERPRINT)
+        batch["_fingerprint"] = fingerprint
         if identity.setdefault(data["name"], fingerprint) != fingerprint:
             raise ValueError(f"Mixed builds or workloads in {path}")
-        implementation = {k: data.get(k) for k in ("mqttsn_client", "mqttsn_version")}
+        implementation = {k: data.get(k) for k in ("mqttsn_client", "mqttsn_version", "mqttsn_retry_ms")}
         if stack is not None and stack != implementation:
             raise ValueError(f"Mixed MQTT-SN implementations in {session}")
         stack = implementation
@@ -52,9 +57,6 @@ def write_outcomes(session, attempts, n, out):
         for row in rows:
             clients.append({**trial, **stack, "name": data["name"], "batch_status": trial["exit_status"],
                             **{k: v for k, v in row.items() if k != "events_ns"}})
-    pd.DataFrame(batches).to_csv(out / "batches.csv", index=False)
-    pd.DataFrame(clients, columns=None if clients else ["run", "attempt", "client"]).to_csv(
-        out / "clients.csv", index=False)
     records = []
     for config, frame in pd.DataFrame(batches).groupby(keys, dropna=False):
         runs = set(frame.run)
@@ -65,6 +67,7 @@ def write_outcomes(session, attempts, n, out):
             record.update(stack)
         successes = sum(c["success"] for c in first)
         record.update(planned_batches=len(runs), retries=len(frame)-len(runs),
+                      first_mqttsn_retries=sum(c.get("mqttsn_retries", 0) for c in first),
                       unobserved_attempts=int((~frame.observed).sum()),
                       completed_batches=int(frame.exit_status.eq(0).sum()),
                       first_clients=len(first), first_successes=successes,
@@ -93,6 +96,14 @@ def write_outcomes(session, attempts, n, out):
             record[key + "_per_operation"] = (frame[key].sum()/ops
                 if ops and key in frame and frame[key].notna().all() else None)
         records.append(record)
-    result = pd.DataFrame(records)
+    return (pd.DataFrame(batches),
+            pd.DataFrame(clients, columns=None if clients else ["run", "attempt", "client"]),
+            pd.DataFrame(records))
+
+
+def write_outcomes(session, attempts, n, out):
+    batches, clients, result = collect_outcomes(session, attempts, n)
+    batches.drop(columns="_fingerprint").to_csv(out / "batches.csv", index=False)
+    clients.to_csv(out / "clients.csv", index=False)
     result.to_csv(out / "reliability.csv", index=False)
     return result

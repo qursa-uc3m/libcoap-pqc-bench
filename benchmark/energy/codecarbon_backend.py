@@ -7,6 +7,7 @@ import time
 import csv
 import logging
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from .base import (MeasurementState, quit_flag, prepare_to_quit,
@@ -37,10 +38,11 @@ def check_system_compatibility() -> dict:
     if not CODECARBON_AVAILABLE:
         return info
     
-    for path in ["/sys/class/powercap/intel-rapl", "/sys/class/powercap/intel-rapl:0"]:
-        if os.path.exists(path):
-            info["rapl_available"] = True
-            break
+    # Linux can expose the RAPL directories with root-only energy counters.
+    info["rapl_available"] = any(
+        os.access(counter, os.R_OK)
+        for counter in Path("/sys/class/powercap").glob("intel-rapl:*/energy_uj")
+    )
     
     try:
         import subprocess
@@ -83,7 +85,7 @@ def print_system_info() -> bool:
     
     if not info['rapl_available']:
         print("\nWARNING: Intel RAPL not available.")
-        print("Power measurements will be TDP-based estimates.")
+        print("CodeCarbon may estimate CPU power from CPU load.")
     
     print("\nSystem is ready for energy monitoring.")
     return True

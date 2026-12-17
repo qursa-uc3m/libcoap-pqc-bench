@@ -179,6 +179,13 @@ int sn_test(MQTTCtx *mqttCtx)
             mqttCtx->client_id,
             mqttCtx->qos);
 
+    /* MQTT-SN 1.2 section 6.13. Zero preserves the single-send control. */
+    const char* retry = getenv("BENCH_MQTTSN_RETRY_MS");
+    char* end = NULL;
+    long retry_ms = retry ? strtol(retry, &end, 10) : 0;
+    if (retry && (!*retry || *end || retry_ms < 0 || retry_ms > 60000))
+        return MQTT_CODE_ERROR_BAD_ARG;
+
     /* Initialize Network */
     rc = SN_ClientNet_Init(&mqttCtx->net, mqttCtx);
     PRINTF("MQTT-SN Net Init: %s (%d)",
@@ -281,8 +288,16 @@ int sn_test(MQTTCtx *mqttCtx)
         PRINTF("MQTT-SN Connect: gateway = %s : %d",
                 mqttCtx->host, mqttCtx->port);
         /* Send Connect and wait for Connect Ack */
+        /* Set the application timer only after wolfSSL has connected. */
+        if (retry_ms)
+            mqttCtx->client.cmd_timeout_ms = (int)retry_ms;
         bench_event("connect");
-        rc = SN_Client_Connect(&mqttCtx->client, connect);
+        for (int attempt = 0; ; ++attempt) {
+            rc = SN_Client_Connect(&mqttCtx->client, connect);
+            if (rc != MQTT_CODE_ERROR_TIMEOUT || !retry_ms || attempt == 3)
+                break;
+            bench_event("mqttsn_retry");
+        }
 
         if (rc != MQTT_CODE_SUCCESS) {
             PRINTF("MQTT-SN Connect: %s (%d)",
@@ -311,7 +326,12 @@ int sn_test(MQTTCtx *mqttCtx)
         regist->topicName = DEFAULT_TOPIC_NAME;
 
         PRINTF("MQTT-SN Register: topic = %s", regist->topicName);
-        rc = SN_Client_Register(&mqttCtx->client, regist);
+        for (int attempt = 0; ; ++attempt) {
+            rc = SN_Client_Register(&mqttCtx->client, regist);
+            if (rc != MQTT_CODE_ERROR_TIMEOUT || !retry_ms || attempt == 3)
+                break;
+            bench_event("mqttsn_retry");
+        }
 
         if ((rc == 0) && (regist->regack.return_code == SN_RC_ACCEPTED)) {
             /* Topic ID is returned in RegAck */
@@ -346,7 +366,13 @@ int sn_test(MQTTCtx *mqttCtx)
         mqttCtx->publishSN.total_len = (word16)XSTRLEN(TEST_MESSAGE);
 
         bench_event("request");
-        rc = SN_Client_Publish(&mqttCtx->client, &mqttCtx->publishSN);
+        for (int attempt = 0; ; ++attempt) {
+            rc = SN_Client_Publish(&mqttCtx->client, &mqttCtx->publishSN);
+            if (rc != MQTT_CODE_ERROR_TIMEOUT || !retry_ms || attempt == 3 || mqttCtx->qos != MQTT_QOS_1)
+                break;
+            bench_event("mqttsn_retry");
+            mqttCtx->publishSN.duplicate = 1;
+        }
         if (rc == MQTT_CODE_SUCCESS && mqttCtx->qos == MQTT_QOS_1 &&
                 mqttCtx->publishSN.resp.return_code != SN_RC_ACCEPTED)
             rc = MQTT_CODE_ERROR_NETWORK;

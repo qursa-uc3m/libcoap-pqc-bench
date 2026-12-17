@@ -6,7 +6,7 @@ openssl="$REPO_ROOT/.deps/openssl"
 target="$REPO_ROOT/.deps/openssl-local"
 provider="$REPO_ROOT/oqs-provider"
 checkout_dependency "$openssl" openssl/openssl openssl-3.6.5
-checkout_dependency "$provider" open-quantum-safe/oqs-provider 4e35abdad7b53fd0f409edceb2ae448a9c2744eb
+checkout_dependency "$provider" open-quantum-safe/oqs-provider 9b60faa92e846af9d1e840b7c57f74d6d1bc78f5
 # Keep certificate tooling separate from the benchmark libraries.
 cd "$openssl"
 ./Configure --prefix="$target" --libdir=lib no-tests "-Wl,-rpath,$target/lib"

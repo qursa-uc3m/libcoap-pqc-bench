@@ -3,7 +3,7 @@ set -e
 source "$(dirname "$0")/dependencies.sh"
 require_wolfssl
 install_oqs_header
-if [[ ! -e "$PREFIX/lib/libwolfmqtt.so" ]]; then
+if ! sha256sum --check --status "$PREFIX/share/wolfmqtt-dtls.sha256" 2>/dev/null; then
     "$REPO_ROOT/scripts/install_wolfmqtt.sh"
 fi
 dir="$REPO_ROOT/pq-mqtt-sn-clients"
@@ -14,7 +14,10 @@ for file in sn-pub.c sn-sub.c; do
         # Permit upgrades from our previous timing hooks without replacing user edits.
         previous=7f6ffed11fada9b4b89d7bd32359a78d73aea5fe9fcd04e7df309d047a0b498f
         if [[ $file == sn-sub.c ]]; then previous=e8366058f36288a410885c7f91572d87765289483413a0514fe2a80182b59ceb; fi
-        [[ $(sha256sum "$dir/src/$file" | cut -d' ' -f1) == "$previous" ]] ||
+        single_send=82adfd42d4031027ae653134d5b98d6d6c4ad428e4339c0ea70164a89a753a76
+        if [[ $file == sn-sub.c ]]; then single_send=087078a52cab2a05aceaba4587b057a64ff9af46dcd0bdb06b0cb4cab7234eb4; fi
+        current=$(sha256sum "$dir/src/$file" | cut -d' ' -f1)
+        [[ $current == "$previous" || $current == "$single_send" ]] ||
         git -C "$dir" diff --quiet HEAD -- "src/$file" || {
             echo "Local changes in $dir/src/$file. Preserve these before rebuilding." >&2
             exit 1

@@ -17,6 +17,20 @@ These are synthetic, composite conditions. A profile changes several factors at 
 
 The suite saves qdisc counters and interface MTU before and after each block. It checks the observable delay, jitter, loss and rate against named profiles. Custom labels are descriptive. A qdisc snapshot cannot prove routing, jitter distribution, realized RTT or per-flow loss. Measure those independently. For a Linux smoke test, `scripts/test_network_profiles.sh` uses private user and network namespaces and a fixed netem seed. It needs the experimental build, test credentials, user namespaces, dumpcap and a version of tc with seed support. It never configures the parent network namespace.
 
+## MQTT-SN retransmissions
+
+The wolfMQTT [receive callback fix](mqttsn-clients-patches/dtls-timeout.patch) is always active for blocking DTLS handshakes. It lets wolfSSL drive its own flight timer. A lost ClientHello can therefore be retransmitted even when the MQTT command timeout exceeds the client deadline. Compare the rebuilt binaries in both arms of a loss experiment.
+
+The historical MQTT-SN workload sends each application request once. Keep `-mqttsn-retry-ms 0` for that control. Use `-mqttsn-retry-ms 2000 -deadline 8` on **both** clients for the recovery arm. The two-second timer and the maximum of three resends per request are experimental choices. The eight-second process budget includes DTLS, all request waits and teardown. It can expire before the retry budget is spent.
+
+Following [MQTT-SN 1.2 §6.13](https://image.mqtt.cn/wp-content/uploads/2024/03/2024032209060883.pdf#page=26), the clients resend a timed-out CONNECT, REGISTER, SUBSCRIBE or QoS 1 PUBLISH in the same session. They keep each message ID and set DUP on repeated SUBSCRIBE and PUBLISH packets. QoS 0 PUBLISH is sent once. A missing PUBACK can cause duplicate delivery at QoS 1. The operation count measures acknowledged requests for QoS 1, with no claim about unique payload delivery.
+
+The DTLS gateway recognizes consecutive identical CONNECT retries before the first subsequent request. A pending broker connection can finish and an active connection can replay CONNACK. This check is scoped to one live DTLS association. A new handshake creates a new association even if the client address and ID are reused. The check excludes plain UDP, forwarded packets and will negotiation.
+
+`mqttsn_retry_ms` identifies the policy. `mqttsn_retries` counts application resends by client. `first_mqttsn_retries` sums those resends on the first attempt of each scheduled batch. DTLS retransmissions and whole-batch retries have separate counters. Keep policies and binary hashes separate in analysis. Use first-attempt completion as the denominator check before interpreting successful-session time or energy.
+
+After building both clients and the gateway, run `scripts/test_mqttsn_loss.py` with Mosquitto and the EC P-256 test credentials installed. The [patch notes](mqttsn-clients-patches/README.md) include a Linux isolation command and the upstream regression test.
+
 ## Gateway scheduling control
 
 The Paho and wolfMQTT 2.2.0 clients use the same MQTT-SN 1.2 gateway. The separate 2.0 probe is excluded from timed workloads. Both clients connect with a clean session, register the same topic and send the same four-byte publish payload or subscribe at QoS 0. The [wire tests](https://github.com/qursa-uc3m/paho-mqttsn-pqc-clients/blob/93eca24fbedbefa349fc9890ba1de9e08c71e3a2/tests/wire.py) check the same requests against independent replies. After installing both stacks, run `scripts/test_local_dependencies.sh` to check the wolfMQTT control against those fixtures and exercise Paho with a broker. Set `BENCH_MQTTSN_CLIENT=wolfmqtt` to exercise the control with the broker.
@@ -67,7 +81,7 @@ Each iteration shuffles the full selected configuration list by seed and block i
 
 For amortization, hold the total offered operations fixed. Compare 100 sequential sessions with one operation each, 10 sessions with 10 each and one with 100. Account for process creation in batch metrics. Use a sufficiently long session deadline and report it alongside any shorter library timeout. Analyze concurrency separately. Compare authentication schemes in a separate block with the KEM fixed.
 
-Three repetitions are a pilot. Determine independent block count from desired precision. Pair configurations by block and estimate uncertainty across blocks. Do not treat clients sharing a gateway as independent repetitions. Retain all first attempts, including deadline failures. Report first-try success and latency conditional on observed completion. Distinguish tool failures from protocol observations. Retries are additional batches, never replacements in the first-attempt denominator.
+Three repetitions are a pilot. Determine independent block count from desired precision. Pair configurations by block and estimate uncertainty across blocks. Do not treat clients sharing a gateway as independent repetitions. Retain all first attempts, including deadline failures. Report first-try success and latency conditional on observed completion. Distinguish tool failures from protocol observations. Whole-batch retries are additional batches and leave the first-attempt denominator unchanged.
 
 ## Fragmentation and retransmission
 

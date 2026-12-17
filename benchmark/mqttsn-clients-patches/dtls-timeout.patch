@@ -1,0 +1,53 @@
+--- a/src/mqtt_socket.c
++++ b/src/mqtt_socket.c
+@@ -29,4 +29,5 @@
+ #endif
+ 
++#include <limits.h>
+ #include "wolfmqtt/mqtt_client.h"
+ #include "wolfmqtt/mqtt_socket.h"
+@@ -121,12 +122,39 @@
+     int rc;
+     MqttClient *client = (MqttClient*)ptr;
+-    (void)ssl; /* Not used */
+-
+-    rc = client->net->read(client->net->context, (byte*)buf, sz,
+-        client->tls.timeout_ms_read);
++    int timeoutMs = client->tls.timeout_ms_read;
++#if defined(WOLFSSL_DTLS) && !defined(WOLFMQTT_NONBLOCK)
++    int dtlsTimer = 0;
++
++    /* With custom I/O, wolfSSL cannot set SO_RCVTIMEO itself. During a
++     * blocking DTLS handshake, report expiry of its own flight timer as
++     * TIMEOUT so wolfSSL can retransmit. Keep shorter caller waits as
++     * WANT_READ. Do not treat an application read timeout as DTLS loss. */
++    if (wolfSSL_dtls(ssl) && !wolfSSL_dtls_get_using_nonblock(ssl) &&
++            !wolfSSL_is_init_finished(ssl)) {
++        int seconds = wolfSSL_dtls_get_current_timeout(ssl);
++        if (seconds > 0 && seconds <= INT_MAX / 1000) {
++            int flightMs = seconds * 1000;
++        #ifdef WOLFSSL_DTLS13
++            if (wolfSSL_dtls13_use_quick_timeout(ssl))
++                flightMs /= 4;
++        #endif
++            if (flightMs <= timeoutMs) {
++                timeoutMs = flightMs;
++                dtlsTimer = 1;
++            }
++        }
++    }
++#else
++    (void)ssl;
++#endif
++
++    rc = client->net->read(client->net->context, (byte*)buf, sz, timeoutMs);
+ 
+     /* save network read response */
+     client->tls.sockRcRead = rc;
+-
++#if defined(WOLFSSL_DTLS) && !defined(WOLFMQTT_NONBLOCK)
++    if (dtlsTimer && rc == MQTT_CODE_ERROR_TIMEOUT)
++        return WOLFSSL_CBIO_ERR_TIMEOUT;
++#endif
+     if (rc == 0 || rc == MQTT_CODE_ERROR_TIMEOUT || rc == MQTT_CODE_STDIN_WAKE
+                                                  || rc == MQTT_CODE_CONTINUE) {

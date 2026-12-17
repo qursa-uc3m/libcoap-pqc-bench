@@ -16,9 +16,8 @@ sys.path.insert(0, str(ROOT / "benchmark"))
 from outcomes import write_outcomes
 from results import aggregate, parse_name, read_runs
 
-INK, MUTED, TEAL, BLUE, ORANGE = "#162d42", "#526779", "#007f75", "#375aa5", "#c65624"
-plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": INK,
-                     "xtick.color": MUTED, "ytick.color": INK, "pdf.fonttype": 42})
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from comprehensive import plots, session_plots
 
 
 def summarize(paths, runs):
@@ -48,8 +47,9 @@ def summarize(paths, runs):
                 configuration=label, mode=mode, group=group, certificate=fields["cert"],
                 negotiated=meta.get("negotiated"), backend=meta.get("backend") or "historical",
                 mqttsn_client=meta.get("mqttsn_client"), mqttsn_version=meta.get("mqttsn_version"),
+                mqttsn_retry_ms=meta.get("mqttsn_retry_ms"),
                 energy_source=meta.get("energy"), clients=fields["n"], runs=len(runs),
-                samples=len(times), median_ms=np.median(times), mean_ms=times.mean(),
+                samples=len(times), sd_ms=times.std(), median_ms=np.median(times), mean_ms=times.mean(),
                 ci95_low_ms=times.mean()-half, ci95_high_ms=times.mean()+half,
                 p95_ms=np.percentile(times, 95) if len(times) >= 20 else np.nan,
                 bytes=complete("total_bytes"), frames=complete("total_frames"),
@@ -59,73 +59,30 @@ def summarize(paths, runs):
                 scheduling=fields["parallel"] or "sequential", client_auth=bool(fields["auth"]))
 
 
-def save(fig, out, stem):
-    for suffix in ("png", "pdf"):
-        fig.savefig(out / f"{stem}.{suffix}", dpi=160, bbox_inches="tight", pad_inches=.28)
-    plt.close(fig)
+def complete_plots(frame, out, stem):
+    """Use the historical renderers with complete batches only."""
+    rows = []
+    for r in frame.itertuples():
+        rows.append(dict(scenario=r.scenario, clients=r.clients, scheduling=r.scheduling,
+                         mode=r.mode, group=r.group, cert=r.certificate,
+                         ms_mean=r.mean_ms, ms_sd=r.sd_ms,
+                         bytes_mean=r.bytes, frames_mean=r.frames, cycles=r.cycles_run,
+                         gross_j=r.energy_mWh_run * 3.6))
+    images = []
+
+    def save(filename, **kwargs):
+        path = out / (stem + "-" + Path(filename).name)
+        plt.savefig(path, **kwargs)
+        plt.savefig(path.with_suffix(".pdf"), bbox_inches="tight")
+        images.append(path)
+
+    with plt.rc_context():
+        plots.configure_style()
+        session_plots(rows, out, save, full=False)
+    return images
 
 
-def profile(rows, out, stem, title, detail):
-    metrics = [("median_ms", "Median time  ·  ms", TEAL), ("p95_ms", "95th percentile  ·  ms", TEAL),
-               ("bytes", "Traffic  ·  bytes", BLUE),
-               ("frames", "Frames", BLUE), ("energy_mWh_run", "Energy  ·  mWh / run", ORANGE),
-               ("cycles_run", "Server cycles / run", ORANGE)]
-    metrics = [item for item in metrics if rows[item[0]].notna().any()]
-    rows = rows.sort_values("median_ms")
-    for start in range(0, len(rows), 20):
-        part = rows.iloc[start:start+20]
-        y = np.arange(len(part))
-        height = 1.65 + .40 * len(part)
-        fig, axes = plt.subplots(1, len(metrics), figsize=(3.25*len(metrics), height), squeeze=False)
-        fig.subplots_adjust(wspace=.2, top=1-.86/height, bottom=.32/height)
-        for i, (metric, label, color) in enumerate(metrics):
-            ax = axes[0, i]
-            ax.set_title(label, fontsize=10, color=color, loc="left", fontweight="bold", pad=10)
-            ax.set_yticks(y, part.configuration if i == 0 else [])
-            ax.set_ylim(len(y)-.45, -.55)
-            maximum = max(rows[metric].max(), .000001)
-            ax.set_xlim(-maximum*.035, maximum * 1.46)
-            for pos, value in enumerate(part[metric]):
-                ax.axhline(pos, color="#e3ebef", linewidth=.7, zorder=-1)
-                if pd.isna(value):
-                    ax.text(0, pos, "unavailable", color=MUTED, va="center", fontsize=8)
-                    continue
-                ax.plot([0, value], [pos, pos], color=color, lw=2.7, alpha=.42)
-                ax.scatter(value, pos, color=color, s=24)
-                number = f"{value:,.0f}" if value >= 1000 else f"{value:,.4g}"
-                ax.annotate(number, (value, pos), xytext=(7, 0), textcoords="offset points",
-                            va="center", fontsize=9, bbox=dict(fc="white", ec="none", pad=.6))
-            ax.tick_params(length=0, labelbottom=False)
-            ax.spines[:].set_visible(False)
-        fig.text(.125, 1-.08/height, title, fontsize=15, weight="bold")
-        fig.text(.125, 1-.34/height, detail, fontsize=9, color=MUTED)
-        save(fig, out, f"{stem}-profile-{start//20+1}")
-
-
-def matrix(rows, out, stem, title):
-    pki = rows[rows["mode"] == "pki"]
-    if min(pki.group.nunique(), pki.certificate.nunique()) < 2:
-        return
-    fig, axes = plt.subplots(1, 2, figsize=(max(9, pki.certificate.nunique()*2.2),
-                                         2.8 + .46*pki.group.nunique()), layout="constrained")
-    fig.suptitle(title, fontsize=14, weight="bold")
-    for ax, metric, label, cmap in zip(axes, ["median_ms", "bytes"],
-                                       ["Median time (ms)", "Mean traffic (bytes)"], ["GnBu", "PuBu"]):
-        grid = pki.pivot(index="group", columns="certificate", values=metric)
-        image = ax.imshow(grid, cmap=cmap, aspect="auto")
-        ax.set_xticks(range(len(grid.columns)), grid.columns, rotation=35, ha="right")
-        ax.set_yticks(range(len(grid)), grid.index)
-        ax.tick_params(length=0, pad=6)
-        ax.set_title(label, color=MUTED, fontsize=10)
-        ax.spines[:].set_visible(False)
-        for (i, j), value in np.ndenumerate(grid.values):
-            text = "–" if pd.isna(value) else (f"{value:,.0f}" if metric == "bytes" else f"{value:.3g}")
-            ax.text(j, i, text, ha="center", va="center",
-                    color="white" if image.norm(value) > .62 else INK, fontsize=9)
-    save(fig, out, stem + "-matrix")
-
-
-def report(session, output=None):
+def report(session, output=None, comprehensive=False):
     session = session.resolve()
     metadata = dict(line.split(": ", 1) for line in (session / "session_metadata.txt").read_text().splitlines()
                     if ": " in line)
@@ -166,13 +123,19 @@ def report(session, output=None):
     n = int(metadata["Number of Clients"])
     context = (f"{target}  ·  {metadata['Network Condition']}  ·  {n} client{'s' if n != 1 else ''}"
                f"  ·  {count} iteration{'s' if count != 1 else ''}  ·  {metadata['Parallelization']}")
+    gap = metadata.get("Sequential client gap (s)")
+    if gap and float(gap) > 0:
+        context += f"  ·  {gap} s gap"
+    if protocol == "mqttsn":
+        client = metadata.get("MQTT-SN client", "wolfmqtt")
+        context += f"  ·  MQTT-SN 1.2 ({client})"
     if metadata.get("Energy Measurement") == "true":
         context += "  ·  " + metadata.get("Energy source", "energy source unknown")
     status = "Retry history unavailable."
     if retries is not None:
         status = f"Additional attempts {retries}. Failed batches {metadata.get('Failed runs', 'unknown')}."
     text = [f"# {label} benchmark", "", context, "", status,
-            "Workflow plots and summary.csv condition on complete batches.", "",
+            "Session plots and summary.csv use complete batches. Duration error bars show one client standard deviation.", "",
             "Times cover the client workflow. Traffic is the mean captured frame volume per client.",
             ("Energy covers the client batch. Server cycles bracket it with acknowledged control messages."
              if reliability is not None else "Energy and CPU cycles cover whole runs."),
@@ -181,9 +144,17 @@ def report(session, output=None):
     if metadata.get("Energy source") == "codecarbon" and metadata["Energy Measurement"] == "true":
         text += ["CodeCarbon estimates local machine energy. Short runs include sampling overhead.", ""]
     if protocol == "mqttsn":
-        client = metadata.get("MQTT-SN client", "wolfmqtt")
-        text += [f"MQTT-SN 1.2 client implementation is `{client}`. "
-                 "The QoS 0 publisher includes a 1 ms drain interval before socket close.", ""]
+        timer = metadata.get("MQTT-SN retry interval (ms)")
+        if timer == "0":
+            text += ["MQTT-SN application retries were disabled.", ""]
+        elif timer:
+            text += [f"MQTT-SN requests waited {timer} ms per reply with up to three resends per request.", ""]
+            if reliability is not None:
+                count_retried = int(reliability.first_mqttsn_retries.sum())
+                text += [f"Clients resent {count_retried} application requests during first batch attempts. "
+                         "This count excludes DTLS retransmissions and whole-batch retries.", ""]
+        if metadata.get("Publish QoS", "0") == "0" and "pub" in metadata.get("Scenarios", ""):
+            text += ["The QoS 0 publisher includes a 1 ms drain interval before socket close.", ""]
     if metadata.get("PKI KEM backend") == "liboqs":
         text += ["liboqs handles the ML-KEM operations. Times include key conversion. "
                  "Signatures and any hybrid elliptic-curve operations use wolfSSL.", ""]
@@ -220,8 +191,7 @@ def report(session, output=None):
         title = f"{label}   /   {scenario}   ·   {resource}" if scenario != resource else f"{label}   /   {resource}"
         if "pki" in rows["mode"].values:
             title += "   ·   " + " / ".join(sorted(set(rows.loc[rows["mode"] == "pki", "backend"])))
-        profile(rows, out, stem, title, context)
-        matrix(rows, out, stem, title)
+        images = complete_plots(rows, out, stem)
         text += [f"## {title}", ""]
         base = rows[rows["mode"] == "nosec"]
         if len(base):
@@ -263,8 +233,14 @@ def report(session, output=None):
                         change_bytes = target_row.bytes.iloc[0] - classical.bytes.iloc[0]
                         text += [f"{change} shifted median time by {change_ms:+.3g} ms and "
                                  f"mean traffic by {change_bytes:+,.0f} bytes per client.", ""]
-        text += [f"![{title}]({path.name})" for path in sorted(out.glob(stem + "-*.png"))] + [""]
+        text += [f"![{title}]({path.name})" for path in images] + [""]
     summary.to_csv(out / "summary.csv", index=False, float_format="%.9g")
+    if comprehensive:
+        from comprehensive import build
+        build([session], out / "analysis")
+    if (out / "analysis/index.html").is_file():
+        text[2:2] = ["[All charts](analysis/index.html) · [PDF](analysis/figures.pdf) · "
+                     "[Detailed statistics](analysis/statistics.csv)", ""]
     (out / "README.md").write_text("\n".join(text))
     print(f"Report in {out}")
     return out
@@ -274,5 +250,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path, help="Path to raw session directory")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--comprehensive", action="store_true", help="Include the complete scenario gallery")
     args = parser.parse_args()
-    report(args.session, args.output)
+    report(args.session, args.output, args.comprehensive)

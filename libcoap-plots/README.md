@@ -1,5 +1,23 @@
 # CoAP and MQTT-SN reports
 
+## Paper preview
+
+The separate [paper renderer](paper.py) reads the combined four-profile client ledger from the local sweep. The example uses the 17 December pilot. Individual session reports have a different schema. Run from the repository root.
+
+```bash
+plots=benchmark/data/plots
+.bench-env/bin/python libcoap-plots/paper.py "$plots/all-algorithms-20261217/clients.csv" \
+    --energy "$plots/paper-preview/measurements" -o "$plots/paper-preview"
+```
+
+Open `paper.pdf` for the network and algorithm comparisons. Each page contains one plot and its caption. The individual vector PDFs omit the caption for use in LaTeX. The directory also contains 300 dpi PNGs and the plotted values in CSV format. The existing session and comparison commands remain independent.
+
+Omit `--energy` to render only the main figures. To collect new paired data, use `bash benchmark/paper-energy.sh DESTINATION` with a fresh directory, then pass that directory to `--energy`. The script needs the local benchmark dependencies, Mosquitto and Linux user and network namespaces. It starts an isolated broker. Each configuration runs once, with 120 sequential clients and a 90 ms gap. The pilot covers CoAP A and C and MQTT-SN publication and subscription with Paho and wolfMQTT. Scenario B adds a one-second wait per operation and is excluded from this energy comparison.
+
+`energy-and-cpu.pdf` uses only matched batch observations. Server or gateway CPU is divided by the number of clients. When perf counters are unavailable, the managed runner records the process CPU clock in `server_cpu_ms`. The renderer rejects mixed units. Energy is the CodeCarbon host estimate for the entire batch minus an equal idle interval. Keep negative differences in the analysis. One batch per condition cannot separate host noise from small energy effects.
+
+## Session reports
+
 Use `-report` with the benchmark suite, or regenerate a session report from the repository root.
 
 ```bash
@@ -10,13 +28,39 @@ Use `-report` with the benchmark suite, or regenerate a session report from the 
 Replace `SESSION_ID` with the folder name. The report uses a headless Matplotlib backend. It writes `plots/<protocol>/<session>` and `aggregated/<protocol>/<session>` beside the raw data tree. Use `--output PATH` to change the report destination.
 
 - Read [measurement boundaries](../benchmark/METHODOLOGY.md). New sessions include `reliability.csv` for first attempts and energy per completed operation, `clients.csv` for client outcomes and `batches.csv` for timing windows. The historical plots and summary use only complete batches.
-- Start with `README.md` for the session settings, retry count, observed differences and plots. Profiles rank median client duration within each scenario and show the 95th percentile, traffic, energy and cycles where available.
-- With at least two groups and two certificate types, paired heatmaps show median time and mean traffic. Read across a row to compare certificates while holding the group fixed.
+- Start with `README.md` for the settings, retry count, observed differences and plots. Both reporting commands use dasobral's original drawing functions in `bench-data-plots.py`, with the protocol labels and 300 dpi output from the later CoAP and MQTT-SN revisions.
+- Duration bars and scatter plots show the mean and one client standard deviation. Heatmaps use the same mean for each group and certificate combination. The traffic bars show means for the raw-session reports. Energy and cycle bars represent whole batches.
+- The original Computer Modern typography uses LaTeX, dvipng and the type1cm, type1ec and siunitx packages. Reports use a serif fallback when these tools are missing.
 - `summary.csv` includes directional traffic, mean and median workflow time, p95 with at least 20 clients across runs, and a 95% Student t interval on iteration means with at least three runs. Interpret that interval only when repetitions are independent.
 - Differences are absolute changes within the same scenario and resource. `vs_nosec` uses plain UDP. `vs_EC_P256` holds the group fixed and `vs_X25519` holds the certificate fixed. A missing comparison or measurement stays blank.
 - Frame lengths include captured headers and retransmissions. Energy is in mWh per batch and cycles bracket the client batch on the server or gateway. Older sessions counted the entire process lifetime. Neither is a per-client measurement. Keep CodeCarbon estimates separate from metered Pi runs.
 
-The following reference describes the older plotting and comparison tools for historical datasets. Use `report.py` for new sessions.
+## Comprehensive analysis
+
+Use `-comprehensive` on a new benchmark run, or add `--comprehensive` to either report command above. Open `analysis/index.html` in the session report to filter by plot type. The same directory contains a multipage PDF, PNGs, `statistics.csv` and `contrasts.csv`.
+
+To compare existing runs, pass the raw session directories together. Replace the uppercase names below with the actual directory names. Use a separate output directory for each selection.
+
+```bash
+./libcoap-plots/generate_all_plots.sh \
+    benchmark/data/raw/coap/{FIDUCIAL,SMART_HOME,SMART_FACTORY,PUBLIC_TRANSPORT} \
+    --scenarios A,B,C -o benchmark/data/plots/coap-networks
+
+./libcoap-plots/generate_all_plots.sh benchmark/data/raw/mqttsn/{PAHO,WOLFMQTT} \
+    --scenarios pub,sub -o benchmark/data/plots/mqttsn
+
+# Render the original layouts from one directory of aggregated CSVs
+./libcoap-plots/generate_all_plots.sh --classic benchmark/data/aggregated/coap/SESSION_ID \
+    -o benchmark/data/plots/classic
+```
+
+- A and C are confirmable and non-confirmable GETs. B shows the recorded delayed response or observation resource. Delayed requests are plotted separately from A and C. MQTT-SN bars group publish and subscribe by algorithm. Omitting `--scenarios` selects every recorded scenario.
+- Client distributions, time, DTLS and traffic use successful first attempts, including successes within partially failed batches. Success rates use all observed first attempts. Missing batches have a separate count. The standard summary and classic plots use complete batches.
+- Each boxplot shows client samples. Traffic candlesticks mark minimum, mode and maximum. The smallest mode wins ties. Radar plots scale each metric from its observed minimum to its maximum across configurations and networks. Energy and power use batch windows. Energy per completed operation includes retries. Unavailable measurements stay blank.
+- The original `bench-data-compare.py` draws trade-offs, radar plots and differences in mean duration from the matched `fiducial` run. Add `--comparisons-only` for just these figures. Use one session per profile with the same workloads, builds, scheduling and energy settings. Other contrasts measure changes from NoSec, X25519 or EC P-256 within a session. The difference plots show seconds and the CSV duration columns use milliseconds. A change in first-attempt success of 0.1 means ten percentage points.
+- Exploratory timing tests use means of independent blocks. They require at least three complete first-attempt blocks per condition. Within-session tests pair by iteration. Network tests use Welch's t-test. P-values are unadjusted. No outliers are discarded.
+
+The `--classic` option reads historical aggregates directly. It also accepts older `benchmark/data/aggregated/SESSION_ID` layouts. It infers the configuration from filenames and generates iteration boxplots when repetitions exist. The remaining reference describes the original plotting and comparison tools.
 
 ## 📋 Table of Contents
 

@@ -1,0 +1,202 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 094e119..5c65fb9 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -64,6 +64,8 @@ static Options parse(int argc, char** argv) {
+     }
+     if (auto count = std::getenv("BENCH_MESSAGES"))
+         o.messages = number(count, 1, 100000);
++    if (auto ms = std::getenv("BENCH_MQTTSN_RETRY_MS"))
++        o.retryMs = number(ms, 0, 60000);
+     if (optind != argc || o.id.empty() || o.id.size() > 23 || o.host.empty())
+         throw std::invalid_argument("expected host and 1-23 byte client ID");
+     if (secure != !o.ca.empty())
+diff --git a/src/session.cpp b/src/session.cpp
+index c088629..a7f976e 100644
+--- a/src/session.cpp
++++ b/src/session.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "transport.hpp"
+ #include <MQTTSNPacket.h>
++#include <algorithm>
+ #include <stdexcept>
++#include <map>
+ #include <unistd.h>
+ 
+ static void require(bool valid, const char* message) {
+@@ -14,18 +16,50 @@ void run(Options& o) {
+     transport.open(o);
+     unsigned char buf[256];
+     auto send = [&](int n) { transport.send(buf, n); };
+-    // These MQTT-SN 1.2 replies all have fixed, short lengths.
+-    auto receive = [&](int type, int size) {
+-        int n = transport.receive(buf, sizeof(buf));
+-        require(n == size && buf[0] == n && buf[1] == type, "unexpected MQTT-SN reply");
++    // MQTT-SN 1.2 section 6.13. Retry only a missing reply, within this session.
++    // A retry can leave a second copy of an accepted reply in flight.
++    // Remember at most one reply per type, only for retried requests.
++    std::map<int, std::string> retriedReplies;
++    auto exchange = [&](int length, int type, int size) {
++        for (int attempt = 0; ; ++attempt) {
++            if (attempt) {
++                event("mqttsn_retry");
++                // Only PUBLISH and SUBSCRIBE carry a DUP bit in these requests.
++                if (type == MQTTSN_PUBACK || type == MQTTSN_SUBACK)
++                    buf[2] |= 0x80;
++            }
++            send(length);
++            unsigned char reply[256];
++            const auto deadline = now_ns() + o.retryMs * 1000000LL;
++            int n = 0;
++            for (;;) {
++                auto left = deadline - now_ns();
++                if (o.retryMs && left <= 0)
++                    break;
++                n = transport.receive(reply, sizeof(reply), o.retryMs ? (left + 999999) / 1000000 : 0);
++                if (n < 2)
++                    break;
++                auto previous = retriedReplies.find(reply[1]);
++                if (previous == retriedReplies.end() ||
++                    previous->second.compare(0, std::string::npos, reinterpret_cast<char*>(reply), n) != 0)
++                    break;
++                n = 0;
++            }
++            if (n == 0 && o.retryMs && attempt < 3)
++                continue;
++            require(n == size && reply[0] == n && reply[1] == type, "missing or unexpected MQTT-SN reply");
++            if (attempt)
++                retriedReplies[type].assign(reinterpret_cast<char*>(reply), n);
++            std::copy_n(reply, n, buf);
++            return;
++        }
+     };
+ 
+     MQTTSNPacket_connectData options = MQTTSNPacket_connectData_initializer;
+     options.clientID.cstring = o.id.data();
+     options.duration = 60;
+     event("connect");
+-    send(MQTTSNSerialize_connect(buf, sizeof(buf), &options));
+-    receive(MQTTSN_CONNACK, 3);
++    exchange(MQTTSNSerialize_connect(buf, sizeof(buf), &options), MQTTSN_CONNACK, 3);
+     int status;
+     require(MQTTSNDeserialize_connack(&status, buf, 3) == 1 && status == 0, "CONNECT rejected");
+     event("connack");
+@@ -33,8 +67,7 @@ void run(Options& o) {
+     char name[] = "wolfMQTT/example/testTopic";
+     MQTTSNString topic = MQTTSNString_initializer;
+     topic.cstring = name;
+-    send(MQTTSNSerialize_register(buf, sizeof(buf), 0, 1, &topic));
+-    receive(MQTTSN_REGACK, 7);
++    exchange(MQTTSNSerialize_register(buf, sizeof(buf), 0, 1, &topic), MQTTSN_REGACK, 7);
+     unsigned short registered, id;
+     unsigned char rc;
+     require(MQTTSNDeserialize_regack(&registered, &id, &rc, buf, 7) == 1 && id == 1 && rc == 0 &&
+@@ -50,10 +83,12 @@ void run(Options& o) {
+         for (int i = 0; i < o.messages; ++i) {
+             unsigned short packet = o.qos ? 1 + (i + 1) % 65535 : 0;
+             event("request");
+-            send(MQTTSNSerialize_publish(buf, sizeof(buf), 0, o.qos, 0, packet, target, payload,
+-                                         sizeof(payload) - 1));
+-            if (o.qos) {
+-                receive(MQTTSN_PUBACK, 7);
++            int len = MQTTSNSerialize_publish(buf, sizeof(buf), 0, o.qos, 0, packet, target,
++                                              payload, sizeof(payload) - 1);
++            if (!o.qos)
++                send(len);
++            else {
++                exchange(len, MQTTSN_PUBACK, 7);
+                 require(MQTTSNDeserialize_puback(&ack_topic, &id, &rc, buf, 7) == 1 &&
+                             id == packet && rc == 0 && ack_topic == registered,
+                         "invalid PUBACK");
+@@ -63,8 +98,7 @@ void run(Options& o) {
+     } else {
+         target.data.long_ = {name, sizeof(name) - 1};
+         event("request");
+-        send(MQTTSNSerialize_subscribe(buf, sizeof(buf), 0, 0, 2, &target));
+-        receive(MQTTSN_SUBACK, 8);
++        exchange(MQTTSNSerialize_subscribe(buf, sizeof(buf), 0, 0, 2, &target), MQTTSN_SUBACK, 8);
+         int qos;
+         require(MQTTSNDeserialize_suback(&qos, &ack_topic, &id, &rc, buf, 8) == 1 && id == 2 &&
+                     rc == 0 && qos == 0 && ack_topic == registered,
+diff --git a/src/session.hpp b/src/session.hpp
+index 38c6c86..6b54f78 100644
+--- a/src/session.hpp
++++ b/src/session.hpp
+@@ -10,6 +10,7 @@ struct Options {
+     std::string ca{};
+     int qos = 0;
+     int messages = 1;
++    int retryMs = 0;
+ };
+ 
+ long long now_ns();
+diff --git a/src/transport.cpp b/src/transport.cpp
+index 3f494ba..d8bcf5d 100644
+--- a/src/transport.cpp
++++ b/src/transport.cpp
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #include "transport.hpp"
+ #include <arpa/inet.h>
++#include <cerrno>
++#include <fcntl.h>
++#include <poll.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <netdb.h>
+@@ -77,6 +80,12 @@ void Transport::open(const Options& options) {
+         throw std::runtime_error("DTLS handshake failed: " +
+                                  std::to_string(wolfSSL_get_error(ssl, rc)));
+     event("dtls_ready");
++    if (options.retryMs) {
++        // A DTLS control datagram can wake poll without producing application data.
++        int flags = fcntl(fd, F_GETFL);
++        check(flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0, "nonblocking UDP failed");
++        wolfSSL_dtls_set_using_nonblock(ssl, 1);
++    }
+     auto negotiated = wolfSSL_get_curve_name(ssl);
+     check(negotiated, "missing negotiated group");
+     std::fprintf(stderr, "Negotiated %s group %s\n", wolfSSL_get_version(ssl), negotiated);
+@@ -88,8 +97,26 @@ void Transport::send(const unsigned char* data, int length) {
+     check(sent == length, "datagram write failed");
+ }
+ 
+-int Transport::receive(unsigned char* data, int capacity) {
+-    auto n = session ? wolfSSL_read(session.get(), data, capacity) : recv(fd, data, capacity, 0);
+-    check(n > 0, "datagram read failed");
+-    return n;
++int Transport::receive(unsigned char* data, int capacity, int timeoutMs) {
++    const auto deadline = now_ns() + timeoutMs * 1000000LL;
++    for (;;) {
++        if (timeoutMs && (!session || !wolfSSL_pending(session.get()))) {
++            auto left = deadline - now_ns();
++            if (left <= 0)
++                return 0;
++            pollfd pfd{fd, POLLIN, 0};
++            int rc = poll(&pfd, 1, static_cast<int>((left + 999999) / 1000000));
++            if (rc < 0 && errno == EINTR)
++                continue;
++            check(rc >= 0, "poll failed");
++            if (!rc)
++                return 0;
++        }
++        auto n = session ? wolfSSL_read(session.get(), data, capacity) : recv(fd, data, capacity, 0);
++        if (timeoutMs && session && n < 0 &&
++            wolfSSL_get_error(session.get(), n) == WOLFSSL_ERROR_WANT_READ)
++            continue;
++        check(n > 0, "datagram read failed");
++        return n;
++    }
+ }
+diff --git a/src/transport.hpp b/src/transport.hpp
+index 151db61..15f4ebd 100644
+--- a/src/transport.hpp
++++ b/src/transport.hpp
+@@ -17,5 +17,5 @@ class Transport {
+     ~Transport();
+     void open(const Options& options);
+     void send(const unsigned char* data, int length);
+-    int receive(unsigned char* data, int capacity);
++    int receive(unsigned char* data, int capacity, int timeoutMs);
+ };

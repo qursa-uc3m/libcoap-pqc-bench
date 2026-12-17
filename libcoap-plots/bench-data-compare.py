@@ -693,7 +693,7 @@ def summarize(all_data, metrics=None):
 
 # 5. VISUALIZATION FUNCTIONS
 
-def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, normalize=False, log_scale=False, output_dir='./bench-plots-compare'):
+def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, normalize=False, log_scale=False, output_dir='./bench-plots-compare', save=plt.savefig):
    """
    Plot mean metric_y vs metric_x per configuration, colored by network for a given scenario.
    Handles both original and filtered data automatically.
@@ -808,6 +808,8 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    # Define markers for algorithms (all 10 KEMs)
    alg_markers = {
        # Pure PQ KEMs - filled shapes
+       'ML_KEM_512': 'o', 'ML_KEM_768': 's', 'ML_KEM_1024': '^',
+       'HQC_1': 'v', 'HQC_3': 'D', 'HQC_5': 'p',
        'KYBER_LEVEL1': 'o',    # Circle
        'KYBER_LEVEL3': 's',    # Square
        'KYBER_LEVEL5': '^',    # Triangle up
@@ -825,6 +827,7 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    
    # Create shorter labels for certificates
    cert_short = {
+       'ML_DSA_44': 'ML-DSA-44', 'ML_DSA_65': 'ML-DSA-65', 'ML_DSA_87': 'ML-DSA-87',
        'DILITHIUM_LEVEL2': 'DIL2',
        'DILITHIUM_LEVEL3': 'DIL3',
        'DILITHIUM_LEVEL5': 'DIL5',
@@ -838,6 +841,7 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    
    # Define colors for signature algorithm clusters
    cert_colors = {
+       'ML_DSA_44': '#984ea3', 'ML_DSA_65': '#ff7f00', 'ML_DSA_87': '#a65628',
        'RSA_2048': '#e41a1c',       # Red
        'EC_P256': '#377eb8',        # Blue
        'EC_ED25519': '#4daf4a',     # Green
@@ -864,8 +868,8 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
        if cert_key not in cert_points:
            cert_points[cert_key] = []
        
-       for net in NETWORKS:
-           if net in x_data_plot.columns and net in y_data_plot.columns:
+       for net in x_data_plot.columns:
+           if net in y_data_plot.columns and idx in y_data_plot.index:
                x = x_data_plot.loc[idx, net]
                y = y_data_plot.loc[idx, net]
                
@@ -965,7 +969,8 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    legend_elements = []
    
    # Network legend
-   for net, color in network_colors.items():
+   for net in x_data_plot.columns:
+       color = network_colors.get(net, 'gray')
        legend_elements.append(Line2D([0], [0], marker='o', color='w', 
                                     markerfacecolor=color, markersize=10, 
                                     label=f'Network: {net}'))
@@ -974,7 +979,8 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    legend_elements.append(Line2D([0], [0], color='none', label=''))
    
    # Algorithm legend
-   for alg, marker in alg_markers.items():
+   for alg in x_data_plot.index.get_level_values('alg').unique():
+       marker = alg_markers.get(alg, 'o')
        if alg == 'none' and not include_nosec:
            continue  # Skip NoSec legend if not included
        if alg != 'none':
@@ -999,14 +1005,14 @@ def plot_tradeoff(all_data, metric_x, metric_y, scenario, include_nosec=False, n
    
    # Ensure output directory exists
    os.makedirs(output_dir, exist_ok=True)
-   plt.savefig(f'{output_dir}/tradeoff_{metric_x}_{metric_y}_{scenario}{suffix}.png', bbox_inches='tight', dpi=300)
+   save(f'{output_dir}/tradeoff_{metric_x}_{metric_y}_{scenario}{suffix}.png', bbox_inches='tight', dpi=300)
    plt.close()
     
 def create_spider_plot(all_data, metrics, scenario, security_modes=['pki', 'psk', 'nosec'], 
                      algorithms=None, certificates=None, include_legend=True,
                      normalization='min_max', baseline_network='fiducial', 
                      apply_metric_inversion=True, max_security_configs=9,
-                     output_dir='./bench-plots-compare'):
+                     output_dir='./bench-plots-compare', save=plt.savefig):
    """
    Create a spider (radar) plot comparing metrics across different networks.
    Handles both original and filtered data automatically.
@@ -1142,7 +1148,7 @@ def create_spider_plot(all_data, metrics, scenario, security_modes=['pki', 'psk'
                valid_configs.append(sec_key)
        
        # Sort configs to ensure consistent order
-       valid_configs.sort()
+       valid_configs.sort(key=lambda config: tuple(v or '' for v in config))
        
        # Limit to max number of configs
        if len(valid_configs) > max_security_configs:
@@ -1447,7 +1453,7 @@ def create_spider_plot(all_data, metrics, scenario, security_modes=['pki', 'psk'
        # Add legend with better placement
        if include_legend:
            fig.subplots_adjust(right=0.7)  # Make room for legend
-           ax.legend(legend_handles, legend_labels, loc='best',
+           ax.legend(legend_handles, legend_labels, loc='center left',
                     bbox_to_anchor=(1.1, 0.5))
        
        # Generate output filename
@@ -1464,7 +1470,8 @@ def create_spider_plot(all_data, metrics, scenario, security_modes=['pki', 'psk'
        filename = f"{output_dir}/spider_{scenario}_{security_str}_{normalization}_{metrics_str}{filtered_suffix}.png"
        
        # Save figure
-       plt.savefig(filename, bbox_inches='tight')
+       save(filename, bbox_inches='tight')
+       plt.close(fig)
        print(f"Saved spider plot to: {filename}")
        
        return filename
@@ -1865,6 +1872,38 @@ def create_network_difference_plot(all_data, metric, scenario,
         if len(sample_size_warnings) > 5:
             print(f"  ... and {len(sample_size_warnings) - 5} more")
     
+    filename = draw_network_differences(all_differences, metric, scenario, baseline_network,
+                                        comparison_networks, output_dir, alpha, use_filtered,
+                                        metric_type, sample_size_warnings)
+
+    # Generate statistical report
+    report = generate_network_difference_report(
+        all_differences, metric, scenario, baseline_network, comparison_networks, alpha, use_filtered, metric_type
+    )
+
+    # Save report
+    report_file = filename.replace('.png', '_report.txt')
+    with open(report_file, 'w') as f:
+        f.write(report)
+    print(f"Statistical report saved to: {report_file}")
+
+    # Return results with enhanced information
+    return {
+        'differences': all_differences,
+        'plot_file': filename,
+        'report_file': report_file,
+        'significant_differences': [d for d in all_differences if d['p_value'] < alpha],
+        'total_comparisons': len(all_differences),
+        'sample_size_warnings': sample_size_warnings,
+        'using_filtered_data': use_filtered,
+        'metric_type': metric_type,
+        'alpha': alpha
+    }
+
+def draw_network_differences(all_differences, metric, scenario, baseline_network, comparison_networks,
+                             output_dir, alpha=.05, use_filtered=False, metric_type="descriptive",
+                             sample_size_warnings=(), save=plt.savefig):
+    """Draw the historical comparison chart, with inference only when supplied."""
     # Create the plot
     fig, ax = plt.subplots(figsize=(16, 10))
     
@@ -1874,9 +1913,9 @@ def create_network_difference_plot(all_data, metric, scenario,
     # Prepare plot data
     positions = np.arange(len(all_differences))
     differences = [d['mean_diff'] for d in all_differences]
-    ci_lower = [d['ci_lower'] for d in all_differences]
-    ci_upper = [d['ci_upper'] for d in all_differences]
-    p_values = [d['p_value'] for d in all_differences]
+    ci_lower = [d.get('ci_lower', d['mean_diff']) for d in all_differences]
+    ci_upper = [d.get('ci_upper', d['mean_diff']) for d in all_differences]
+    p_values = [d.get('p_value', np.nan) for d in all_differences]
     labels = [d['config_label'] for d in all_differences]
     sample_warnings = [d.get('sample_size_warning', False) for d in all_differences]
     test_types = [d.get('test_type', 'unknown') for d in all_differences]
@@ -1910,8 +1949,9 @@ def create_network_difference_plot(all_data, metric, scenario,
     # Add confidence intervals
     err_lower = np.array(differences) - np.array(ci_lower)
     err_upper = np.array(ci_upper) - np.array(differences)
-    ax.errorbar(positions, differences, yerr=[err_lower, err_upper],
-                fmt='none', color='black', capsize=3, capthick=1)
+    if metric_type != 'descriptive':
+        ax.errorbar(positions, differences, yerr=[err_lower, err_upper],
+                    fmt='none', color='black', capsize=3, capthick=1)
     
     # Add horizontal line at zero (no difference)
     ax.axhline(y=0, color='black', linestyle='-', linewidth=1, alpha=0.8)
@@ -1947,7 +1987,9 @@ def create_network_difference_plot(all_data, metric, scenario,
     # Enhanced legend
     legend_elements = []
     
-    if metric_type == 'continuous':
+    if metric_type == 'descriptive':
+        legend_elements.append(plt.Rectangle((0,0),1,1, color='#757575', alpha=0.8, label='Observed difference'))
+    elif metric_type == 'continuous':
         legend_elements.extend([
             plt.Rectangle((0,0),1,1, color='#d32f2f', alpha=0.8, label=f'Significant increase (p $<$ {alpha})'),
             plt.Rectangle((0,0),1,1, color='#1976d2', alpha=0.8, label=f'Significant decrease (p $<$ {alpha})'),
@@ -1987,32 +2029,12 @@ def create_network_difference_plot(all_data, metric, scenario,
     filename = f"{output_dir}/network_difference_{clean_metric}_{scenario}_{comp_str}_vs_{baseline_network}{filtered_suffix}{metric_suffix}.png"
     
     # Save plot
-    plt.savefig(filename, bbox_inches='tight')
+    save(filename, bbox_inches='tight')
+    plt.close(fig)
     print(f"Network difference plot saved to: {filename}")
     
-    # Generate statistical report
-    report = generate_network_difference_report(
-        all_differences, metric, scenario, baseline_network, comparison_networks, alpha, use_filtered, metric_type
-    )
-    
-    # Save report
-    report_file = filename.replace('.png', '_report.txt')
-    with open(report_file, 'w') as f:
-        f.write(report)
-    print(f"Statistical report saved to: {report_file}")
-    
-    # Return results with enhanced information
-    return {
-        'differences': all_differences,
-        'plot_file': filename,
-        'report_file': report_file,
-        'significant_differences': [d for d in all_differences if d['p_value'] < alpha],
-        'total_comparisons': len(all_differences),
-        'sample_size_warnings': sample_size_warnings,
-        'using_filtered_data': use_filtered,
-        'metric_type': metric_type,
-        'alpha': alpha
-    }
+    return filename
+
 
 def generate_network_difference_report(differences, metric, scenario, baseline_network, 
                                      comparison_networks, alpha, use_filtered, metric_type='continuous'):

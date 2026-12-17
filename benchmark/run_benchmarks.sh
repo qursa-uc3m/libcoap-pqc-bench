@@ -15,6 +15,7 @@ PYTHON="$REPO_ROOT/.bench-env/bin/python"
 [[ -x $PYTHON ]] || PYTHON=python3
 BACKEND=native
 REPORT=false
+REPORT_ARGS=()
 RUN_COUNT=0
 # Set timing defaults (can be overridden in config.env or config.local.env)
 TIMING_RETRY_LOCAL="${TIMING_RETRY_LOCAL:-2.0}"
@@ -51,6 +52,7 @@ BENCH_MESSAGES=${BENCH_MESSAGES:-1}
 BENCH_GATEWAY_WAKEUP=${BENCH_GATEWAY_WAKEUP:-eventfd}
 export BENCH_MQTTSN_CLIENT=${BENCH_MQTTSN_CLIENT:-paho}
 BENCH_QOS=0
+export BENCH_MQTTSN_RETRY_MS=0
 export BENCH_DEADLINE=""
 export BENCH_QOS BENCH_MESSAGES BENCH_GATEWAY_WAKEUP BENCH_TRACE_SEED BENCH_OUTCOME
 BENCHMARK_FAILURES=0
@@ -87,6 +89,7 @@ show_help() {
     echo "                        coap: CoAP over DTLS (libcoap)"
     echo "                        mqttsn: MQTT-SN 1.2 via the Paho gateway"
     echo "  -mqttsn-client STACK  paho (default) or wolfmqtt"
+    echo "  -mqttsn-retry-ms MS   MQTT-SN response timeout, up to 3 resends (0 disables, default)"
     echo
     echo "Optional arguments:"
     echo "  -s TIME               Time for observer mode in seconds (enables observer mode)"
@@ -99,6 +102,7 @@ show_help() {
     echo "  -energy               CodeCarbon locally or FNIRSI with -rasp"
     echo "  -backend NAME         native (default), liboqs (ML-KEM callback), oqs-experimental or mixed"
     echo "  -report               Aggregate and plot this session after completion"
+    echo "  -comprehensive        Include the full plot gallery and comparison tables"
     echo "  -cert-filter PATTERN  Only run certificate configs matching pattern (comma-separated)"
     echo "  -security MODES       Security modes to test (comma-separated: pki,psk,nosec)"
     echo "                        Note: MQTT-SN only supports pki,nosec (no PSK)"
@@ -366,11 +370,12 @@ create_iteration_summary() {
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -rasp|-energy|-report|-y|-v|-h|--help) ;;
+        -rasp|-energy|-report|-comprehensive|-y|-v|-h|--help) ;;
         *) [[ $# -ge 2 && -n $2 && $2 != -* ]] || fail "Missing value for $1" ;;
     esac
     case $1 in
         -mqttsn-client) BENCH_MQTTSN_CLIENT=$2; shift 2 ;;
+        -mqttsn-retry-ms) BENCH_MQTTSN_RETRY_MS=$2; shift 2 ;;
         -qos) BENCH_QOS=$2; shift 2 ;;
         -seed) BENCH_SEED=$2; shift 2 ;;
         -messages) BENCH_MESSAGES=$2; shift 2 ;;
@@ -379,6 +384,7 @@ while [[ $# -gt 0 ]]; do
         -gateway-wakeup) BENCH_GATEWAY_WAKEUP=$2; shift 2 ;;
         -backend) BACKEND=$2; shift 2 ;;
         -report) REPORT=true; shift ;;
+        -comprehensive) REPORT=true; REPORT_ARGS=(--comprehensive); shift ;;
         -n)
             NUM_CLIENTS="$2"
             shift 2
@@ -528,6 +534,10 @@ fi
 [[ $BENCH_SEED =~ ^[0-9]+$ && $MAX_RETRIES =~ ^[1-9][0-9]*$ ]] || fail "Invalid seed or attempt count"
 [[ $BENCH_MESSAGES =~ ^[1-9][0-9]{0,5}$ && $BENCH_MESSAGES -le 100000 ]] || fail "Invalid message count"
 [[ $BENCH_GATEWAY_WAKEUP == eventfd || $BENCH_GATEWAY_WAKEUP == poll ]] || fail "Invalid gateway wakeup"
+if [[ $BENCH_MQTTSN_RETRY_MS != 0 ]]; then
+    [[ $PROTOCOL == mqttsn && $BENCH_MQTTSN_RETRY_MS =~ ^[1-9][0-9]{0,4}$ && $BENCH_MQTTSN_RETRY_MS -le 60000 ]] ||
+        fail "Use -mqttsn-retry-ms 1..60000 with MQTT-SN, or 0 to disable"
+fi
 [[ $BACKEND == native || $BACKEND == liboqs || $BACKEND == oqs-experimental || $BACKEND == mixed ]] || fail "Use native, liboqs, oqs-experimental or mixed"
 if [[ $RASP_SERVER == true ]]; then
     LOCAL_MODE=false
@@ -714,6 +724,7 @@ METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
     if [[ $PROTOCOL == mqttsn ]]; then
         echo "MQTT-SN client: $BENCH_MQTTSN_CLIENT"
         echo "MQTT-SN version: 1.2"
+        echo "MQTT-SN retry interval (ms): $BENCH_MQTTSN_RETRY_MS"
     fi
     echo "Publish QoS: $BENCH_QOS"
     echo "Messages per session: $BENCH_MESSAGES"
@@ -732,6 +743,7 @@ METADATA_FILE="${SESSION_DIR}/session_metadata.txt"
     echo "Groups: $GROUPS_LIST"
     echo "Signatures: $SIGNATURES_LIST"
     echo "Parallelization: ${PARALLELIZATION:-sequential}"
+    if [[ -z $PARALLELIZATION ]]; then echo "Sequential client gap (s): $TIMING_CLIENT_POLL"; fi
     echo "PKI KEM backend: $BACKEND"
     if [[ $MEASURE_ENERGY == true ]]; then echo "Energy source: $ENERGY_MONITOR_TYPE"; fi
     echo "Observer seconds: $OBSERVE_TIME"
@@ -797,7 +809,7 @@ log "SUCCESS" "Total duration: ${HOURS}h ${MINUTES}m ${SECONDS}s"
 
 log INFO "Results in $SESSION_DIR"
 if [[ $REPORT == true ]]; then
-    "$PYTHON" "$REPO_ROOT/libcoap-plots/report.py" "$SESSION_DIR" || exit 1
+    "$PYTHON" "$REPO_ROOT/libcoap-plots/report.py" "$SESSION_DIR" "${REPORT_ARGS[@]}" || exit 1
 else
     log INFO "Analyze with $PYTHON $REPO_ROOT/libcoap-plots/report.py $SESSION_DIR"
 fi
